@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin declarative BI report engine (`v0.1.0`, `Lin >= 0.22.0`) uniting `dataframe`, `decimal`, `chart`, `barcode`, `icons`, `xlsx`, `pdf-gen`, and `table`.
+Pure-Lin declarative BI report engine (`v0.1.2`, `Lin >= 0.22.0-rc.1`) uniting `dataframe`, `decimal`, `chart`, `barcode`, `icons`, `xlsx`, `pdf-gen`, and `table`.
 
 ## Features
 
@@ -52,16 +52,16 @@ let textTable = try report.TableReportRenderer.New().Render(doc)
 
 ## Benchmarks
 
-Verified on `Lin 0.22.0-dev` snapshot (native, commit `5a24b65`):
+Verified on `Lin 0.22.0-rc.1` (`aarch64-macos`, `lin bench --opt speed --samples 5 --time 200ms`):
 
-| Benchmark | Time | Memory / Allocs |
-| --- | --- | --- |
-| `BenchReportHtmlRender` | `212.5 us (+/- 4.1%)` | `92.7 KB`, `1060 allocs` |
-| `BenchReportXlsxRender` | `472.0 us (+/- 0.4%)` | `411.8 KB`, `927 allocs` |
+| Benchmark | `0.1.1` Baseline | `0.1.2` Optimized | Speedup | Memory / Allocs (`0.1.1` -> `0.1.2`) |
+| --- | --- | --- | --- | --- |
+| `BenchReportHtmlRender` | `223.6 us` | `95.6 us` | **2.34×** | `92.9 KB / 1,060a` -> `39.0 KB / 155a` |
+| `BenchReportXlsxRender` | `535.9 us` | `362.7 us` | **1.48×** | `346.9 KB / 920a` -> `272.5 KB / 461a` |
 
 ## Cross-Target Support & Scope
 
-- Checked with zero warnings on `native --include-tests`, `x86_64-linux`, `wasm32-wasi`, and `js-none`.
+- Checked with zero warnings on `native`, `x86_64-linux`, `x86_64-windows` (`--include-tests`), plus `wasm32-wasi` and `js-none`.
 - `PdfReportRenderer.New()` uses Standard-14 `Helvetica`, which covers ASCII/Latin-1 text; for CJK or custom typography pass TrueType font bytes to `PdfReportRenderer.NewWithFont(fontName, fontBytes)`.
 - Dependencies: `xlsx` (`>=0.1.3`), `pdf-gen` (`>=0.1.3`), `chart` (`>=0.2.1`), `barcode` (`>=0.1.1`), `icons` (`>=0.1.0`), `dataframe` (`>=0.2.6`), `table` (`>=0.1.7`), `decimal` (`>=0.2.1`).
 

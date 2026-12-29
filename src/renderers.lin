@@ -14,52 +14,156 @@ import std.strings
 import table
 import xlsx
 
+@Inline
+@NoGC
+fun FirstHtmlEscapeByte(bs: Slice[U8]) -> I64 {
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == b'&' || b == b'<' || b == b'>' || b == b'"' || b == b'\'' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+fun AppendHtmlEscaped(sb: StringBuilder, s: String) {
+	let bs = s.Bytes()
+	let first = FirstHtmlEscapeByte(bs)
+	if first < 0 {
+		sb.Append(s)
+		return
+	}
+	let n = bs.Len()
+	var segStart: I64 = 0
+	var i = first
+	for i < n {
+		let b = bs[i]
+		if b == b'&' || b == b'<' || b == b'>' || b == b'"' || b == b'\'' {
+			if i > segStart {
+				sb.Append(s.Slice(segStart, i))
+			}
+			if b == b'&' {
+				sb.Append("&amp;")
+			} else if b == b'<' {
+				sb.Append("&lt;")
+			} else if b == b'>' {
+				sb.Append("&gt;")
+			} else if b == b'"' {
+				sb.Append("&quot;")
+			} else {
+				sb.Append("&#39;")
+			}
+			segStart = i + 1
+		}
+		i += 1
+	}
+	if segStart < n {
+		sb.Append(s.Slice(segStart, n))
+	}
+}
+
+fun AppendPageTokenHtml(sb: StringBuilder, template: String, pageNum: I64, totalPages: I64) {
+	if template.Len() == 0 {
+		return
+	}
+	let bs = template.Bytes()
+	let first = FirstOpenBrace(bs)
+	if first < 0 {
+		AppendHtmlEscaped(sb, template)
+		return
+	}
+	let n = bs.Len()
+	var segStart: I64 = 0
+	var i = first
+	for i < n {
+		if bs[i] == b'{' {
+			let tok = MatchPageTokenAt(bs, i, n)
+			if tok == 6 {
+				if i > segStart {
+					AppendHtmlEscaped(sb, template.Slice(segStart, i))
+				}
+				AppendI64(sb, pageNum)
+				i += 6
+				segStart = i
+				continue
+			} else if tok == 7 {
+				if i > segStart {
+					AppendHtmlEscaped(sb, template.Slice(segStart, i))
+				}
+				AppendI64(sb, totalPages)
+				i += 7
+				segStart = i
+				continue
+			}
+		}
+		i += 1
+	}
+	if segStart < n {
+		AppendHtmlEscaped(sb, template.Slice(segStart, n))
+	}
+}
+
 /// Escapes untrusted HTML/XML text and attribute values (`&`, `<`, `>`, `"`, `'`) to prevent XSS.
 pub fun EscapeHtml(s: String) -> String {
 	let bs = s.Bytes()
-	let sb = StringBuilder.WithCapacity(bs.Len())
-	var i: I64 = 0
-	for i < bs.Len() {
-		let b = bs[i]
-		if b == b'&' {
-			sb.Append("&amp;")
-		} else if b == b'<' {
-			sb.Append("&lt;")
-		} else if b == b'>' {
-			sb.Append("&gt;")
-		} else if b == b'"' {
-			sb.Append("&quot;")
-		} else if b == b'\'' {
-			sb.Append("&#39;")
-		} else {
-			sb.AppendByte(b)
-		}
-		i += 1
+	if FirstHtmlEscapeByte(bs) < 0 {
+		return s
 	}
+	let sb = StringBuilder.WithCapacity(bs.Len() + 16)
+	AppendHtmlEscaped(sb, s)
 	sb.Build()
 }
 
-/// Escapes Markdown table cell delimiters (`|`, newlines, backslashes) deterministically.
-fun EscapeMarkdownCell(s: String) -> String {
+@Inline
+@NoGC
+fun FirstMdEscapeByte(bs: Slice[U8]) -> I64 {
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b == b'|' || b == b'\n' || b == b'\r' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+/// Appends Markdown table cell text with deterministic delimiter escaping (`|`, newlines).
+fun AppendMarkdownCell(sb: StringBuilder, s: String) {
 	let bs = s.Bytes()
-	let sb = StringBuilder.WithCapacity(bs.Len())
-	var i: I64 = 0
-	for i < bs.Len() {
+	let first = FirstMdEscapeByte(bs)
+	if first < 0 {
+		sb.Append(s)
+		return
+	}
+	let n = bs.Len()
+	var segStart: I64 = 0
+	var i = first
+	for i < n {
 		let b = bs[i]
-		if b == b'|' {
-			sb.Append("\\|")
-		} else if b == b'\n' || b == b'\r' {
-			sb.AppendByte(b' ')
-		} else {
-			sb.AppendByte(b)
+		if b == b'|' || b == b'\n' || b == b'\r' {
+			if i > segStart {
+				sb.Append(s.Slice(segStart, i))
+			}
+			if b == b'|' {
+				sb.Append("\\|")
+			} else {
+				sb.AppendByte(b' ')
+			}
+			segStart = i + 1
 		}
 		i += 1
 	}
-	sb.Build()
+	if segStart < n {
+		sb.Append(s.Slice(segStart, n))
+	}
 }
 
-/// Renders a Code128 barcode as crisp inline `<svg>` bars.
-pub fun RenderBarcodeSvg(payload: String, height: I64) -> String ! ReportError {
+fun AppendBarcodeSvg(sb: StringBuilder, payload: String, height: I64) -> Unit ! ReportError {
 	let code = match barcode.EncodeCode128(payload) {
 		.Ok(c) => c
 		.Err(e) => return .Err(ReportError.New(.Render, "barcode encode failed: " + e.ToString()))
@@ -68,31 +172,44 @@ pub fun RenderBarcodeSvg(payload: String, height: I64) -> String ! ReportError {
 	let n = code.modules.Len()
 	let barW: I64 = 2
 	let totalW = n * barW + 16
-	let sb = StringBuilder.New()
+	let barH = h - 8
 	sb.Append(#"<svg xmlns="http://www.w3.org/2000/svg" width=""#)
-	sb.Append(totalW.ToString())
+	AppendI64(sb, totalW)
 	sb.Append(#"" height=""#)
-	sb.Append(h.ToString())
+	AppendI64(sb, h)
 	sb.Append(#"" viewBox="0 0 "#)
-	sb.Append(totalW.ToString())
-	sb.Append(" ")
-	sb.Append(h.ToString())
+	AppendI64(sb, totalW)
+	sb.AppendByte(b' ')
+	AppendI64(sb, h)
 	sb.Append(##""><rect width="100%" height="100%" fill="#ffffff"/>"##)
 	var i: I64 = 0
 	for i < n {
 		if code.modules[i] {
-			let x = 8 + i * barW
-			sb.Append("<rect x=\"")
-			sb.Append(x.ToString())
+			let runStart = i
+			i += 1
+			for i < n && code.modules[i] {
+				i += 1
+			}
+			let runW = (i - runStart) * barW
+			sb.Append(#"<rect x=""#)
+			AppendI64(sb, 8 + runStart * barW)
 			sb.Append(#"" y="4" width=""#)
-			sb.Append(barW.ToString())
+			AppendI64(sb, runW)
 			sb.Append(#"" height=""#)
-			sb.Append((h - 8).ToString())
+			AppendI64(sb, barH)
 			sb.Append(##"" fill="#0f172a"/>"##)
+		} else {
+			i += 1
 		}
-		i += 1
 	}
 	sb.Append("</svg>")
+	.Ok(.())
+}
+
+/// Renders a Code128 barcode as crisp inline `<svg>` bars.
+pub fun RenderBarcodeSvg(payload: String, height: I64) -> String ! ReportError {
+	let sb = StringBuilder.WithCapacity(256 + payload.Len() * 144)
+	try AppendBarcodeSvg(sb, payload, height)
 	.Ok(sb.Build())
 }
 
@@ -117,6 +234,89 @@ fun WriteXlsxRow(var w: xlsx.StreamWriter, rowNum: I64, cells: List[xlsx.CellVal
 	}
 }
 
+@Inline
+@NoGC
+fun ClassifyNumericCell(raw: String) -> I64 {
+	// Returns 0 = definitely not a number, 1 = plain decimal literal (safe for F64.Parse),
+	// 2 = scientific notation or >18 digits (verify via Decimal.Parse).
+	let bs = raw.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return 0
+	}
+	var lo: I64 = 0
+	for lo < n && (bs[lo] == b' ' || bs[lo] == b'\t' || bs[lo] == b'\n' || bs[lo] == b'\r') {
+		lo += 1
+	}
+	var hi = n
+	for hi > lo && (bs[hi - 1] == b' ' || bs[hi - 1] == b'\t' || bs[hi - 1] == b'\n' || bs[hi - 1] == b'\r') {
+		hi -= 1
+	}
+	if lo >= hi {
+		return 0
+	}
+	var i = lo
+	if bs[i] == b'-' || bs[i] == b'+' {
+		i += 1
+	}
+	if i >= hi {
+		return 0
+	}
+	var digits: I64 = 0
+	var sawDot = false
+	for i < hi {
+		let b = bs[i]
+		if b >= b'0' && b <= b'9' {
+			digits += 1
+		} else if b == b'.' && !sawDot {
+			sawDot = true
+		} else if (b == b'e' || b == b'E') && digits > 0 {
+			return 2
+		} else {
+			return 0
+		}
+		i += 1
+	}
+	if digits == 0 {
+		return 0
+	}
+	if digits > 18 || lo != 0 || hi != n {
+		return 2
+	}
+	1
+}
+
+fun CellFromRaw(raw: String) -> xlsx.CellValue {
+	let cls = ClassifyNumericCell(raw)
+	if cls == 0 {
+		return .Str(raw)
+	}
+	if cls == 1 {
+		return match F64.Parse(raw) {
+			.Some(f) => .Num(f)
+			.None => .Str(raw)
+		}
+	}
+	match decimal.Decimal.Parse(raw) {
+		.Ok(_) => match F64.Parse(raw) {
+			.Some(f) => .Num(f)
+			.None => .Str(raw)
+		}
+		.Err(_) => .Str(raw)
+	}
+}
+
+fun FormatXlsxAggCell(a: AggResult) -> String {
+	let lbl = a.op.Label()
+	let sb = StringBuilder.WithCapacity(lbl.Len() + a.label.Len() + a.value.Len() + 3)
+	sb.Append(lbl)
+	sb.AppendByte(b' ')
+	sb.Append(a.label)
+	sb.Append(": ")
+	sb.Append(a.value)
+	sb.Build()
+}
+
 def XlsxReportRenderer: ReportRenderer {
 	pub fun FormatName(self) -> String {
 		_ = self
@@ -130,24 +330,29 @@ def XlsxReportRenderer: ReportRenderer {
 
 	pub fun Render(self, doc: ReportDocument) -> RenderedReport ! ReportError {
 		try doc.Validate()
-		let groups = try doc.BuildGroups()
-		let totals = try doc.ComputeGrandTotals()
+		let gt = try doc.BuildGroupsAndTotals()
+		let groups = gt.groups
+		let totals = gt.totals
 
 		var w = xlsx.StreamWriter.New()
-		let cols: List[xlsx.ColWidthSpec] = []
+		let nCols = doc.headers.Len()
+		let cols = List[xlsx.ColWidthSpec].WithCapacity(nCols)
 		var ci: I64 = 0
-		for ci < doc.headers.Len() {
+		for ci < nCols {
 			cols.Push(xlsx.ColWidthSpec{ minCol: ci + 1; maxCol: ci + 1; width: 18.0 })
 			ci += 1
 		}
-		let merges: List[xlsx.MergeRange] = []
-		if doc.headers.Len() > 1 {
-			merges.Push(xlsx.MergeRange{
-				startRow: 1
-				startCol: 1
-				endRow: 1
-				endCol: doc.headers.Len()
-			})
+		let merges: List[xlsx.MergeRange] = if nCols > 1 {
+			[
+				xlsx.MergeRange{
+					startRow: 1
+					startCol: 1
+					endRow: 1
+					endCol: nCols
+				},
+			]
+		} else {
+			[]
 		}
 		match w.BeginSheet(self.sheetName, cols, merges) {
 			.Ok(_) => {}
@@ -169,15 +374,16 @@ def XlsxReportRenderer: ReportRenderer {
 			}
 			si += 1
 		}
-		let hdrCells: List[xlsx.CellValue] = []
+		let hdrCells = List[xlsx.CellValue].WithCapacity(nCols)
 		ci = 0
-		for ci < doc.headers.Len() {
+		for ci < nCols {
 			hdrCells.Push(.Str(doc.headers[ci]))
 			ci += 1
 		}
 		try WriteXlsxRow(var w, rowNum, hdrCells)
 		rowNum += 1
 
+		let rowCells = List[xlsx.CellValue].WithCapacity(nCols)
 		var gi: I64 = 0
 		for gi < groups.Len() {
 			let g = groups[gi]
@@ -188,32 +394,22 @@ def XlsxReportRenderer: ReportRenderer {
 			var ri: I64 = 0
 			for ri < g.rows.Len() {
 				let r = g.rows[ri]
-				let cells: List[xlsx.CellValue] = []
+				rowCells.Clear()
 				ci = 0
 				for ci < r.Len() {
-					let raw = r[ci]
-					match decimal.Decimal.Parse(raw) {
-						.Ok(d) => {
-							_ = d
-							match F64.Parse(raw) {
-								.Some(f) => cells.Push(.Num(f))
-								.None => cells.Push(.Str(raw))
-							}
-						}
-						.Err(_) => cells.Push(.Str(raw))
-					}
+					rowCells.Push(CellFromRaw(r[ci]))
 					ci += 1
 				}
-				try WriteXlsxRow(var w, rowNum, cells)
+				try WriteXlsxRow(var w, rowNum, rowCells)
 				rowNum += 1
 				ri += 1
 			}
 			if doc.groupByCol >= 0 && g.aggregates.Len() > 0 {
-				let sumCells: List[xlsx.CellValue] = [.Str("Subtotal (" + g.key + ")")]
+				let sumCells = List[xlsx.CellValue].WithCapacity(1 + g.aggregates.Len())
+				sumCells.Push(.Str("Subtotal (" + g.key + ")"))
 				var ai: I64 = 0
 				for ai < g.aggregates.Len() {
-					let a = g.aggregates[ai]
-					sumCells.Push(.Str(a.op.Label() + " " + a.label + ": " + a.value))
+					sumCells.Push(.Str(FormatXlsxAggCell(g.aggregates[ai])))
 					ai += 1
 				}
 				try WriteXlsxRow(var w, rowNum, sumCells)
@@ -223,11 +419,11 @@ def XlsxReportRenderer: ReportRenderer {
 		}
 
 		if totals.Len() > 0 {
-			let totalCells: List[xlsx.CellValue] = [.Str("Grand Total")]
+			let totalCells = List[xlsx.CellValue].WithCapacity(1 + totals.Len())
+			totalCells.Push(.Str("Grand Total"))
 			var ai: I64 = 0
 			for ai < totals.Len() {
-				let a = totals[ai]
-				totalCells.Push(.Str(a.op.Label() + " " + a.label + ": " + a.value))
+				totalCells.Push(.Str(FormatXlsxAggCell(totals[ai])))
 				ai += 1
 			}
 			try WriteXlsxRow(var w, rowNum, totalCells)
@@ -266,7 +462,7 @@ def PdfReportRenderer {
 }
 
 fun MakeBannerRow(colCount: I64, lead: String, detail: String) -> List[String] {
-	let r: List[String] = []
+	let r = List[String].WithCapacity(colCount)
 	var ci: I64 = 0
 	for ci < colCount {
 		if ci == 0 {
@@ -294,8 +490,9 @@ def PdfReportRenderer: ReportRenderer {
 
 	pub fun Render(self, doc: ReportDocument) -> RenderedReport ! ReportError {
 		try doc.Validate()
-		let groups = try doc.BuildGroups()
-		let totals = try doc.ComputeGrandTotals()
+		let gt = try doc.BuildGroupsAndTotals()
+		let groups = gt.groups
+		let totals = gt.totals
 		var pdfDoc = match pdf_gen.PdfDoc.New(pdf_gen.PdfLimits.Default()) {
 			.Ok(d) => d
 			.Err(e) => return .Err(ReportError.New(.Render, "PdfDoc.New: " + e.ToString()))
@@ -321,13 +518,13 @@ def PdfReportRenderer: ReportRenderer {
 		let colCount = doc.headers.Len()
 		let availW = 523.0
 		let colW = availW / colCount as F64
-		let widths: List[F64] = []
+		let widths = List[F64].WithCapacity(colCount)
 		var ci: I64 = 0
 		for ci < colCount {
 			widths.Push(colW)
 			ci += 1
 		}
-		let allRows: List[List[String]] = []
+		let allRows = List[List[String]].WithCapacity(doc.rows.Len() + groups.Len() * 2 + doc.sections.Len() + 2)
 		var si: I64 = 0
 		for si < doc.sections.Len() {
 			let sec = doc.sections[si]
@@ -348,7 +545,7 @@ def PdfReportRenderer: ReportRenderer {
 				ri += 1
 			}
 			if doc.groupByCol >= 0 && g.aggregates.Len() > 0 {
-				let subRow: List[String] = []
+				let subRow = List[String].WithCapacity(colCount)
 				ci = 0
 				for ci < colCount {
 					if ci == 0 {
@@ -366,7 +563,7 @@ def PdfReportRenderer: ReportRenderer {
 			gi += 1
 		}
 		if totals.Len() > 0 {
-			let sumRow: List[String] = []
+			let sumRow = List[String].WithCapacity(colCount)
 			ci = 0
 			for ci < colCount {
 				if ci == 0 {
@@ -381,13 +578,16 @@ def PdfReportRenderer: ReportRenderer {
 			}
 			allRows.Push(sumRow)
 		}
-		let footerSb = StringBuilder.New()
-		if doc.watermark.Len() > 0 {
-			footerSb.Append("[")
+		let footerText = if doc.watermark.Len() > 0 {
+			let footerSb = StringBuilder.WithCapacity(doc.watermark.Len() + doc.author.Len() + 4)
+			footerSb.AppendByte(b'[')
 			footerSb.Append(doc.watermark)
 			footerSb.Append("] ")
+			footerSb.Append(doc.author)
+			footerSb.Build()
+		} else {
+			doc.author
 		}
-		footerSb.Append(doc.author)
 		let spec = pdf_gen.TableSpec{
 			headers: doc.headers
 			rows: allRows
@@ -399,7 +599,7 @@ def PdfReportRenderer: ReportRenderer {
 			rowPaddingPt: 5.0
 			lineHeightFactor: 1.45
 			headerText: doc.title
-			footerText: footerSb.Build()
+			footerText: footerText
 			showPageNumbers: true
 		}
 		match pdfDoc.AddTable(pdf_gen.PageSize.A4(), spec) {
@@ -415,6 +615,8 @@ def PdfReportRenderer: ReportRenderer {
 }
 
 // --- 3. HTML/SVG Renderer ---
+
+const HTML_STYLE_HEAD: String = "</title><style>body{font-family:system-ui,sans-serif;margin:24px;color:#0f172a;background:#f8fafc}.watermark{position:fixed;top:40%;left:20%;font-size:48px;color:rgba(15,23,42,.06);transform:rotate(-25deg);pointer-events:none}header,footer{display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #0ea5e9;padding:8px 0}.section{margin:14px 0;padding:12px 14px;background:#fff;border:1px solid #e2e8f0;border-radius:6px}.callout{margin-top:8px;padding:8px 12px;background:#e0f2fe;border-left:4px solid #0284c7;font-weight:600}table{width:100%;border-collapse:collapse;margin:16px 0;background:#fff}th,td{border:1px solid #cbd5e1;padding:6px 10px;text-align:left;font-size:13px}th{background:#e2e8f0}.group{background:#f1f5f9;font-weight:600}.total{background:#e0f2fe;font-weight:700}</style></head><body>"
 
 /// XSS-safe self-contained HTML report renderer embedding structured sections, `chart` SVG,
 /// `icons` SVG, Code128 barcode SVG, watermark overlay, group subtotals, and dynamic `Page N of M` bands.
@@ -440,27 +642,22 @@ def HtmlReportRenderer: ReportRenderer {
 
 	pub fun Render(self, doc: ReportDocument) -> RenderedReport ! ReportError {
 		try doc.Validate()
-		let groups = try doc.BuildGroups()
-		let totals = try doc.ComputeGrandTotals()
-		let pages = try doc.Paginate()
-		let totalPages = pages.Len()
+		let gt = try doc.BuildGroupsAndTotals()
+		let groups = gt.groups
+		let totals = gt.totals
+		let totalPages = doc.TotalPageCount()
+		let nCols = doc.headers.Len()
 
-		let sb = StringBuilder.New()
+		let estCap = 1536 + doc.rows.Len() * (nCols * 24 + 16) + doc.sections.Len() * 192 +
+			(if doc.chartSpec.IsSome() { 2560 } else { 0 }) +
+			(if doc.barcodeText.Len() > 0 { 2048 } else { 0 })
+		let sb = StringBuilder.WithCapacity(estCap)
 		sb.Append(#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>"#)
-		sb.Append(EscapeHtml(doc.title))
-		sb.Append("</title><style>")
-		sb.Append("body{font-family:system-ui,sans-serif;margin:24px;color:#0f172a;background:#f8fafc}")
-		sb.Append(".watermark{position:fixed;top:40%;left:20%;font-size:48px;color:rgba(15,23,42,.06);transform:rotate(-25deg);pointer-events:none}")
-		sb.Append("header,footer{display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #0ea5e9;padding:8px 0}")
-		sb.Append(".section{margin:14px 0;padding:12px 14px;background:#fff;border:1px solid #e2e8f0;border-radius:6px}")
-		sb.Append(".callout{margin-top:8px;padding:8px 12px;background:#e0f2fe;border-left:4px solid #0284c7;font-weight:600}")
-		sb.Append("table{width:100%;border-collapse:collapse;margin:16px 0;background:#fff}")
-		sb.Append("th,td{border:1px solid #cbd5e1;padding:6px 10px;text-align:left;font-size:13px}")
-		sb.Append("th{background:#e2e8f0}.group{background:#f1f5f9;font-weight:600}.total{background:#e0f2fe;font-weight:700}")
-		sb.Append("</style></head><body>")
+		AppendHtmlEscaped(sb, doc.title)
+		sb.Append(HTML_STYLE_HEAD)
 		if doc.watermark.Len() > 0 {
 			sb.Append(#"<div class="watermark">"#)
-			sb.Append(EscapeHtml(doc.watermark))
+			AppendHtmlEscaped(sb, doc.watermark)
 			sb.Append("</div>")
 		}
 		sb.Append(#"<header><div style="display:flex;align-items:center;gap:8px">"#)
@@ -468,15 +665,15 @@ def HtmlReportRenderer: ReportRenderer {
 			sb.Append(iconSvg)
 		}
 		sb.Append("<div><strong>")
-		sb.Append(EscapeHtml(doc.title))
+		AppendHtmlEscaped(sb, doc.title)
 		sb.Append("</strong>")
 		if doc.pageHeader.subtitle.Len() > 0 {
 			sb.Append(#"<div style="font-size:12px;color:#475569">"#)
-			sb.Append(EscapeHtml(FormatPageToken(doc.pageHeader.subtitle, 1, totalPages)))
+			AppendPageTokenHtml(sb, doc.pageHeader.subtitle, 1, totalPages)
 			sb.Append("</div>")
 		}
 		sb.Append("</div></div><span>")
-		sb.Append(EscapeHtml(FormatPageToken(doc.pageFooter.rightText, 1, totalPages)))
+		AppendPageTokenHtml(sb, doc.pageFooter.rightText, 1, totalPages)
 		sb.Append("</span></header>")
 
 		var si: I64 = 0
@@ -485,12 +682,12 @@ def HtmlReportRenderer: ReportRenderer {
 			sb.Append(#"<section class="section">"#)
 			if sec.heading.Len() > 0 {
 				sb.Append("<h2>")
-				sb.Append(EscapeHtml(sec.heading))
+				AppendHtmlEscaped(sb, sec.heading)
 				sb.Append("</h2>")
 			}
 			if sec.body.Len() > 0 {
 				sb.Append("<p>")
-				sb.Append(EscapeHtml(sec.body))
+				AppendHtmlEscaped(sb, sec.body)
 				sb.Append("</p>")
 			}
 			if sec.bullets.Len() > 0 {
@@ -498,7 +695,7 @@ def HtmlReportRenderer: ReportRenderer {
 				var bi: I64 = 0
 				for bi < sec.bullets.Len() {
 					sb.Append("<li>")
-					sb.Append(EscapeHtml(sec.bullets[bi]))
+					AppendHtmlEscaped(sb, sec.bullets[bi])
 					sb.Append("</li>")
 					bi += 1
 				}
@@ -506,7 +703,7 @@ def HtmlReportRenderer: ReportRenderer {
 			}
 			if sec.callout.Len() > 0 {
 				sb.Append(#"<div class="callout">"#)
-				sb.Append(EscapeHtml(sec.callout))
+				AppendHtmlEscaped(sb, sec.callout)
 				sb.Append("</div>")
 			}
 			sb.Append("</section>")
@@ -526,9 +723,9 @@ def HtmlReportRenderer: ReportRenderer {
 
 		sb.Append("<table><thead><tr>")
 		var ci: I64 = 0
-		for ci < doc.headers.Len() {
+		for ci < nCols {
 			sb.Append("<th>")
-			sb.Append(EscapeHtml(doc.headers[ci]))
+			AppendHtmlEscaped(sb, doc.headers[ci])
 			sb.Append("</th>")
 			ci += 1
 		}
@@ -538,9 +735,9 @@ def HtmlReportRenderer: ReportRenderer {
 			let g = groups[gi]
 			if doc.groupByCol >= 0 {
 				sb.Append(#"<tr class="group"><td colspan=""#)
-				sb.Append(doc.headers.Len().ToString())
+				AppendI64(sb, nCols)
 				sb.Append("\">Group: ")
-				sb.Append(EscapeHtml(g.key))
+				AppendHtmlEscaped(sb, g.key)
 				sb.Append("</td></tr>")
 			}
 			var ri: I64 = 0
@@ -548,10 +745,10 @@ def HtmlReportRenderer: ReportRenderer {
 				let row = g.rows[ri]
 				sb.Append("<tr>")
 				ci = 0
-				for ci < doc.headers.Len() {
+				for ci < nCols {
 					sb.Append("<td>")
 					if ci < row.Len() {
-						sb.Append(EscapeHtml(row[ci]))
+						AppendHtmlEscaped(sb, row[ci])
 					}
 					sb.Append("</td>")
 					ci += 1
@@ -561,7 +758,7 @@ def HtmlReportRenderer: ReportRenderer {
 			}
 			if doc.groupByCol >= 0 && g.aggregates.Len() > 0 {
 				sb.Append(#"<tr class="group"><td colspan=""#)
-				sb.Append(doc.headers.Len().ToString())
+				AppendI64(sb, nCols)
 				sb.Append("\">Subtotal: ")
 				var ai: I64 = 0
 				for ai < g.aggregates.Len() {
@@ -569,7 +766,11 @@ def HtmlReportRenderer: ReportRenderer {
 					if ai > 0 {
 						sb.Append(" | ")
 					}
-					sb.Append(EscapeHtml(a.op.Label() + " " + a.label + "=" + a.value))
+					sb.Append(a.op.Label())
+					sb.AppendByte(b' ')
+					AppendHtmlEscaped(sb, a.label)
+					sb.AppendByte(b'=')
+					AppendHtmlEscaped(sb, a.value)
 					ai += 1
 				}
 				sb.Append("</td></tr>")
@@ -578,7 +779,7 @@ def HtmlReportRenderer: ReportRenderer {
 		}
 		if totals.Len() > 0 {
 			sb.Append(#"<tr class="total"><td colspan=""#)
-			sb.Append(doc.headers.Len().ToString())
+			AppendI64(sb, nCols)
 			sb.Append("\">Grand Total: ")
 			var ai: I64 = 0
 			for ai < totals.Len() {
@@ -586,7 +787,11 @@ def HtmlReportRenderer: ReportRenderer {
 				if ai > 0 {
 					sb.Append(" | ")
 				}
-				sb.Append(EscapeHtml(a.op.Label() + " " + a.label + "=" + a.value))
+				sb.Append(a.op.Label())
+				sb.AppendByte(b' ')
+				AppendHtmlEscaped(sb, a.label)
+				sb.AppendByte(b'=')
+				AppendHtmlEscaped(sb, a.value)
 				ai += 1
 			}
 			sb.Append("</td></tr>")
@@ -594,15 +799,14 @@ def HtmlReportRenderer: ReportRenderer {
 		sb.Append("</tbody></table>")
 
 		if doc.barcodeText.Len() > 0 {
-			let bcSvg = try RenderBarcodeSvg(doc.barcodeText, 40)
 			sb.Append(#"<div class="barcode">"#)
-			sb.Append(bcSvg)
+			try AppendBarcodeSvg(sb, doc.barcodeText, 40)
 			sb.Append("</div>")
 		}
 		sb.Append("<footer><span>")
-		sb.Append(EscapeHtml(doc.author))
+		AppendHtmlEscaped(sb, doc.author)
 		sb.Append("</span><span>")
-		sb.Append(EscapeHtml(FormatPageToken(doc.pageFooter.rightText, totalPages, totalPages)))
+		AppendPageTokenHtml(sb, doc.pageFooter.rightText, totalPages, totalPages)
 		sb.Append("</span></footer></body></html>")
 
 		.Ok(RenderedReport{
@@ -639,12 +843,13 @@ def MarkdownReportRenderer: ReportRenderer {
 
 	pub fun Render(self, doc: ReportDocument) -> RenderedReport ! ReportError {
 		try doc.Validate()
-		let groups = try doc.BuildGroups()
-		let totals = try doc.ComputeGrandTotals()
-		let pages = try doc.Paginate()
-		let totalPages = pages.Len()
+		let gt = try doc.BuildGroupsAndTotals()
+		let groups = gt.groups
+		let totals = gt.totals
+		let totalPages = doc.TotalPageCount()
+		let nCols = doc.headers.Len()
 
-		let sb = StringBuilder.New()
+		let sb = StringBuilder.WithCapacity(512 + doc.rows.Len() * (nCols * 16 + 8) + doc.sections.Len() * 128)
 		sb.Append("# ")
 		sb.Append(doc.title)
 		sb.Append("\n\n")
@@ -654,8 +859,8 @@ def MarkdownReportRenderer: ReportRenderer {
 			sb.Append("\n\n")
 		}
 		if doc.pageHeader.subtitle.Len() > 0 {
-			sb.Append("_")
-			sb.Append(FormatPageToken(doc.pageHeader.subtitle, 1, totalPages))
+			sb.AppendByte(b'_')
+			AppendPageToken(sb, doc.pageHeader.subtitle, 1, totalPages)
 			sb.Append("_\n\n")
 		}
 
@@ -675,11 +880,11 @@ def MarkdownReportRenderer: ReportRenderer {
 			for bi < sec.bullets.Len() {
 				sb.Append("- ")
 				sb.Append(sec.bullets[bi])
-				sb.Append("\n")
+				sb.AppendByte(b'\n')
 				bi += 1
 			}
 			if sec.bullets.Len() > 0 {
-				sb.Append("\n")
+				sb.AppendByte(b'\n')
 			}
 			if sec.callout.Len() > 0 {
 				sb.Append("> ")
@@ -697,38 +902,38 @@ def MarkdownReportRenderer: ReportRenderer {
 				sb.Append(g.key)
 				sb.Append("\n\n")
 			}
-			sb.Append("|")
+			sb.AppendByte(b'|')
 			var ci: I64 = 0
-			for ci < doc.headers.Len() {
-				sb.Append(" ")
-				sb.Append(EscapeMarkdownCell(doc.headers[ci]))
+			for ci < nCols {
+				sb.AppendByte(b' ')
+				AppendMarkdownCell(sb, doc.headers[ci])
 				sb.Append(" |")
 				ci += 1
 			}
 			sb.Append("\n|")
 			ci = 0
-			for ci < doc.headers.Len() {
+			for ci < nCols {
 				sb.Append(" --- |")
 				ci += 1
 			}
-			sb.Append("\n")
+			sb.AppendByte(b'\n')
 			var ri: I64 = 0
 			for ri < g.rows.Len() {
 				let row = g.rows[ri]
-				sb.Append("|")
+				sb.AppendByte(b'|')
 				ci = 0
-				for ci < doc.headers.Len() {
-					sb.Append(" ")
+				for ci < nCols {
+					sb.AppendByte(b' ')
 					if ci < row.Len() {
-						sb.Append(EscapeMarkdownCell(row[ci]))
+						AppendMarkdownCell(sb, row[ci])
 					}
 					sb.Append(" |")
 					ci += 1
 				}
-				sb.Append("\n")
+				sb.AppendByte(b'\n')
 				ri += 1
 			}
-			sb.Append("\n")
+			sb.AppendByte(b'\n')
 			if doc.groupByCol >= 0 && g.aggregates.Len() > 0 {
 				sb.Append("**Subtotal (")
 				sb.Append(g.key)
@@ -740,7 +945,7 @@ def MarkdownReportRenderer: ReportRenderer {
 						sb.Append(" | ")
 					}
 					sb.Append(a.op.Label())
-					sb.Append(" ")
+					sb.AppendByte(b' ')
 					sb.Append(a.label)
 					sb.Append(" = ")
 					sb.Append(a.value)
@@ -760,7 +965,7 @@ def MarkdownReportRenderer: ReportRenderer {
 					sb.Append(" | ")
 				}
 				sb.Append(a.op.Label())
-				sb.Append(" ")
+				sb.AppendByte(b' ')
 				sb.Append(a.label)
 				sb.Append(" = ")
 				sb.Append(a.value)
@@ -771,12 +976,11 @@ def MarkdownReportRenderer: ReportRenderer {
 
 		sb.Append("---\n")
 		sb.Append(doc.author)
-		let foot = FormatPageToken(doc.pageFooter.rightText, totalPages, totalPages)
-		if foot.Len() > 0 {
+		if doc.pageFooter.rightText.Len() > 0 {
 			sb.Append(" — ")
-			sb.Append(foot)
+			AppendPageToken(sb, doc.pageFooter.rightText, totalPages, totalPages)
 		}
-		sb.Append("\n")
+		sb.AppendByte(b'\n')
 		.Ok(RenderedReport{
 			format: self.FormatName()
 			mimeType: self.MimeType()
@@ -813,8 +1017,7 @@ def TableReportRenderer: ReportRenderer {
 	pub fun Render(self, doc: ReportDocument) -> RenderedReport ! ReportError {
 		try doc.Validate()
 		let totals = try doc.ComputeGrandTotals()
-		let pages = try doc.Paginate()
-		let totalPages = pages.Len()
+		let totalPages = doc.TotalPageCount()
 
 		var tbl = table.Table.New()
 		tbl.SetStyle(self.style)
@@ -825,9 +1028,10 @@ def TableReportRenderer: ReportRenderer {
 			ri += 1
 		}
 		if totals.Len() > 0 {
-			let footer: List[String] = []
+			let nCols = doc.headers.Len()
+			let footer = List[String].WithCapacity(nCols)
 			var ci: I64 = 0
-			for ci < doc.headers.Len() {
+			for ci < nCols {
 				if ci == 0 {
 					footer.Push("TOTAL")
 				} else if ci - 1 < totals.Len() {
@@ -840,18 +1044,19 @@ def TableReportRenderer: ReportRenderer {
 			}
 			tbl.SetFooter(footer)
 		}
-		let sb = StringBuilder.New()
+		let rendered = tbl.Render()
+		let sb = StringBuilder.WithCapacity(doc.title.Len() + doc.watermark.Len() + rendered.Len() + 48)
 		sb.Append(doc.title)
 		if doc.watermark.Len() > 0 {
 			sb.Append(" [")
 			sb.Append(doc.watermark)
-			sb.Append("]")
+			sb.AppendByte(b']')
 		}
-		sb.Append("\n")
-		sb.Append(tbl.Render())
-		sb.Append("\n")
-		sb.Append(FormatPageToken(doc.pageFooter.rightText, 1, totalPages))
-		sb.Append("\n")
+		sb.AppendByte(b'\n')
+		sb.Append(rendered)
+		sb.AppendByte(b'\n')
+		AppendPageToken(sb, doc.pageFooter.rightText, 1, totalPages)
+		sb.AppendByte(b'\n')
 		.Ok(RenderedReport{
 			format: self.FormatName()
 			mimeType: self.MimeType()

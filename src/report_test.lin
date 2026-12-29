@@ -381,3 +381,52 @@ fun TestDeterministicFormattingAcrossAllRenderersAndTempDirExport(t: ^testing.Te
 		.Err(e) => t.Fail(e.ToString())
 	}
 }
+
+@Test
+fun TestFusedGroupAggregationsManyGroupsAndTokenEdges(t: ^testing.Test) {
+	// Exercise >16 distinct groups (hash-map promotion) + multi-column aggregations + scientific notation XLSX cells.
+	var b = ReportBuilder.New("Multi-Group Audit", ["Group", "Amount", "Qty"])
+	var i: I64 = 0
+	for i < 20 {
+		b.AddRow(["G" + i.ToString(), "10.50", "2"])
+		b.AddRow(["G" + i.ToString(), " 4.50 ", "1e1"])
+		i += 1
+	}
+	b.GroupBy(0)
+	b.AddAgg(1, "Amount", .Sum)
+	b.AddAgg(1, "Amount", .Avg)
+	b.AddAgg(1, "Amount", .Min)
+	b.AddAgg(1, "Amount", .Max)
+	b.AddAgg(2, "Qty", .Sum)
+	b.AddAgg(1, "Rows", .Count)
+
+	let doc = MustOk(t, b.Build())
+	let groups = MustOk(t, doc.BuildGroups())
+	t.Equal(groups.Len(), 20)
+	t.Equal(groups[0].aggregates[0].value, "15")
+	t.Equal(groups[19].aggregates[0].value, "15")
+
+	let totals = MustOk(t, doc.ComputeGrandTotals())
+	t.Equal(totals[0].value, "300")
+	t.Equal(totals[1].value, "7.5")
+	t.Equal(totals[2].value, "4.5")
+	t.Equal(totals[3].value, "10.5")
+	t.Equal(totals[4].value, "240")
+	t.Equal(totals[5].value, "40")
+
+	// Render HTML + XLSX + Markdown and verify grand total parity and partial brace preservation.
+	let htmlRep = MustOk(t, HtmlReportRenderer.New().Render(doc))
+	let html = String.FromBytes(htmlRep.bytes.AsSlice())
+	t.Assert(html.Contains("SUM Amount=300"))
+	t.Assert(html.Contains("SUM Qty=240"))
+
+	let xRep = MustOk(t, XlsxReportRenderer.New().Render(doc))
+	match xlsx.Read(xRep.bytes) {
+		.Ok(wb) => t.Assert(wb.sheets[0].rows.Len() >= 60)
+		.Err(e) => t.Fail("XLSX multi-group readback failed: " + e.ToString())
+	}
+
+	// Partial / unknown braces in FormatPageToken and clean EscapeHtml fast path.
+	t.Equal(FormatPageToken("Keep {pag} and {page and {pages}", 2, 9), "Keep {pag} and {page and 9")
+	t.Equal(EscapeHtml("Clean ASCII 123"), "Clean ASCII 123")
+}

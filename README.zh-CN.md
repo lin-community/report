@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-纯 Lin 声明式 BI 报表引擎（`v0.1.0`，`Lin >= 0.22.0`）：串联 `dataframe`、`decimal`、`chart`、`barcode`、`icons`、`xlsx`、`pdf-gen` 与 `table`。
+纯 Lin 声明式 BI 报表引擎（`v0.1.2`，`Lin >= 0.22.0-rc.1`）：串联 `dataframe`、`decimal`、`chart`、`barcode`、`icons`、`xlsx`、`pdf-gen` 与 `table`。
 
 ## 核心特性
 
@@ -52,16 +52,16 @@ let textTable = try report.TableReportRenderer.New().Render(doc)
 
 ## 基准测试
 
-在 `Lin 0.22.0-dev` 快照（native，commit `5a24b65`）上实测：
+在 `Lin 0.22.0-rc.1`（`aarch64-macos`，`lin bench --opt speed --samples 5 --time 200ms`）上实测：
 
-| 基准项 | 耗时 | 内存 / 分配次数 |
-| --- | --- | --- |
-| `BenchReportHtmlRender` | `212.5 us (+/- 4.1%)` | `92.7 KB`，`1060 allocs` |
-| `BenchReportXlsxRender` | `472.0 us (+/- 0.4%)` | `411.8 KB`，`927 allocs` |
+| 基准项 | `0.1.1` 基线 | `0.1.2` 优化后 | 加速比 | 内存 / 分配次数（`0.1.1` -> `0.1.2`） |
+| --- | --- | --- | --- | --- |
+| `BenchReportHtmlRender` | `223.6 us` | `95.6 us` | **2.34×** | `92.9 KB / 1,060a` -> `39.0 KB / 155a` |
+| `BenchReportXlsxRender` | `535.9 us` | `362.7 us` | **1.48×** | `346.9 KB / 920a` -> `272.5 KB / 461a` |
 
 ## 跨目标支持与说明
 
-- 已通过 `native --include-tests`、`x86_64-linux`、`wasm32-wasi`、`js-none` 零警告检查。
+- 已通过 `native`、`x86_64-linux`、`x86_64-windows`（含 `--include-tests`）以及 `wasm32-wasi`、`js-none` 零警告检查。
 - `PdfReportRenderer.New()` 默认使用 Standard-14 `Helvetica`（仅覆盖 ASCII/Latin-1 字符）；渲染中文或自定义字体时请通过 `PdfReportRenderer.NewWithFont(fontName, fontBytes)` 传入 TrueType 字体字节。
 - 依赖：`xlsx`（`>=0.1.3`）、`pdf-gen`（`>=0.1.3`）、`chart`（`>=0.2.1`）、`barcode`（`>=0.1.1`）、`icons`（`>=0.1.0`）、`dataframe`（`>=0.2.6`）、`table`（`>=0.1.7`）、`decimal`（`>=0.2.1`）。
 
