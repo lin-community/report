@@ -214,7 +214,7 @@ fun TestMarkdownRendererSectionsTablesPipeEscapingAndTotals(t: ^testing.Test) {
 
 @Test
 fun TestXlsxRendererRoundTripWithGroupsAndSections(t: ^testing.Test) {
-	var doc = SampleReportDoc()
+	let doc = SampleReportDoc()
 	doc.sections.Push(ReportSection{ heading: "Summary"; body: "Strong Q4" })
 	let xRep = MustOk(t, XlsxReportRenderer.New().Render(doc))
 	t.Equal(xRep.format, "xlsx")
@@ -231,7 +231,7 @@ fun TestXlsxRendererRoundTripWithGroupsAndSections(t: ^testing.Test) {
 
 @Test
 fun TestPdfRendererMultiPageGroupedAndFailClosedFont(t: ^testing.Test) {
-	var doc = SampleReportDoc()
+	let doc = SampleReportDoc()
 	doc.sections.Push(ReportSection{ heading: "Overview"; body: "Regional breakdown" })
 	let pRep = MustOk(t, PdfReportRenderer.New().Render(doc))
 	t.Equal(pRep.format, "pdf")
