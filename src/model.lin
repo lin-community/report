@@ -98,8 +98,17 @@ pub struct ReportPage {
 	pub rows: List[List[String]]
 }
 
-/// Declarative BI report document combining tabular data, grouping, aggregations,
-/// watermark, optional embedded chart, barcode payload, and header/footer icons.
+/// Structured narrative section (heading, prose body, bullet points, and optional callout)
+/// rendered ahead of tabular data across HTML, Markdown, PDF, XLSX, and Table outputs.
+pub struct ReportSection {
+	pub heading: String
+	pub body: String = ""
+	pub bullets: List[String] = []
+	pub callout: String = ""
+}
+
+/// Declarative BI report document combining tabular data, structured sections, grouping,
+/// aggregations, watermark, optional embedded chart, barcode payload, and header/footer icons.
 pub struct ReportDocument {
 	pub title: String
 	pub author: String = "Lin Report Engine"
@@ -124,6 +133,7 @@ pub struct ReportDocument {
 	}
 	pub aggSpecs: List[AggColumn] = []
 	pub chartSpec: ?chart.ChartSpec = .None
+	pub sections: List[ReportSection] = []
 }
 
 /// Binary output emitted by a `ReportRenderer`.
@@ -299,7 +309,7 @@ def ReportDocument {
 		if self.rowsPerPage <= 0 {
 			return .Err(ReportError.New(.InvalidDocument, "rowsPerPage must be positive"))
 		}
-		if self.groupByCol >= self.headers.Len() {
+		if self.groupByCol < -1 || self.groupByCol >= self.headers.Len() {
 			return .Err(ReportError.New(.InvalidDocument, "groupByCol out of range"))
 		}
 		var i: I64 = 0
@@ -401,5 +411,93 @@ def ReportDocument {
 			p += 1
 		}
 		.Ok(pages)
+	}
+}
+
+/// Fluent builder for constructing validated `ReportDocument` instances with sections,
+/// tabular rows, grouping, exact decimal aggregations, charts, barcodes, and watermarks.
+pub struct ReportBuilder {
+	doc: ReportDocument
+}
+
+def ReportBuilder {
+	/// Starts a new report builder with `title` and column `headers`.
+	pub fun New(title: String, headers: List[String]) -> ReportBuilder {
+		ReportBuilder{ doc: ReportDocument{ title: title; headers: headers; rows: [] } }
+	}
+
+	/// Sets the document author metadata.
+	pub fun Author(var self, author: String) {
+		self.doc.author = author
+	}
+
+	/// Sets the watermark banner text.
+	pub fun Watermark(var self, watermark: String) {
+		self.doc.watermark = watermark
+	}
+
+	/// Sets the header icon name from `lin-community/icons`.
+	pub fun Icon(var self, iconName: String) {
+		self.doc.iconName = iconName
+	}
+
+	/// Sets the Code128 barcode payload embedded in rendered output.
+	pub fun Barcode(var self, payload: String) {
+		self.doc.barcodeText = payload
+	}
+
+	/// Appends a single tabular detail row.
+	pub fun AddRow(var self, row: List[String]) {
+		self.doc.rows.Push(row)
+	}
+
+	/// Appends multiple tabular detail rows.
+	pub fun AddRows(var self, rows: List[List[String]]) {
+		var i: I64 = 0
+		for i < rows.Len() {
+			self.doc.rows.Push(rows[i])
+			i += 1
+		}
+	}
+
+	/// Enables grouping by 0-based column index `col`.
+	pub fun GroupBy(var self, col: I64) {
+		self.doc.groupByCol = col
+	}
+
+	/// Sets deterministic pagination page size (`rowsPerPage`).
+	pub fun RowsPerPage(var self, n: I64) {
+		self.doc.rowsPerPage = n
+	}
+
+	/// Sets page header band specification.
+	pub fun HeaderBand(var self, band: BandSpec) {
+		self.doc.pageHeader = band
+	}
+
+	/// Sets page footer band specification.
+	pub fun FooterBand(var self, band: BandSpec) {
+		self.doc.pageFooter = band
+	}
+
+	/// Adds an exact `decimal.Decimal` aggregation column specification.
+	pub fun AddAgg(var self, columnIndex: I64, label: String, op: AggOp) {
+		self.doc.aggSpecs.Push(AggColumn{ columnIndex: columnIndex; label: label; op: op })
+	}
+
+	/// Appends a structured narrative section (`heading`, `body`, `bullets`, `callout`).
+	pub fun AddSection(var self, section: ReportSection) {
+		self.doc.sections.Push(section)
+	}
+
+	/// Attaches an embedded `chart.ChartSpec`.
+	pub fun Chart(var self, spec: chart.ChartSpec) {
+		self.doc.chartSpec = .Some(spec)
+	}
+
+	/// Validates and returns the constructed `ReportDocument`.
+	pub fun Build(self) -> ReportDocument ! ReportError {
+		try self.doc.Validate()
+		.Ok(self.doc)
 	}
 }

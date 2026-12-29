@@ -1,0 +1,84 @@
+# Lin Programming Language — LLM Reference (lin 0.22.0-rc.1)
+
+> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+
+## Syntax & Anti-Hallucination Quick Reference
+- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
+- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
+- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
+- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
+- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
+- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
+- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
+- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
+- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+
+## Module `report`
+Declarative `ReportDocument` model, exact `decimal` aggregations, grouping,
+- `pub enum ReportErrorKind { InvalidDocument Aggregation Render InvalidInput }` — Error categories returned by `report`.
+- `pub struct ReportError { pub kind: ReportErrorKind pub message: String }` — Structured error returned by `report` builders and renderers.
+- `pub fun ReportError.New(kind: ReportErrorKind, message: String) -> ReportError` — Constructs a new `ReportError`.
+- `pub fun ReportError.ToString(self) -> String` — Formats this error with a stable `"report: <kind>: <message>"` prefix.
+- `pub enum AggOp { Sum Avg Min Max Count }` — Aggregation operators supported on numeric report columns.
+- `pub fun AggOp.Label(self) -> String` — Returns the display label for this operator.
+- `pub struct AggColumn { pub columnIndex: I64 pub label: String pub op: AggOp }` — Specification of one summary metric computed per group and across the grand total.
+- `pub struct AggResult { pub columnIndex: I64 pub label: String pub op: AggOp pub value: String }` — Computed aggregation value using exact `decimal.Decimal` arithmetic.
+- `pub struct BandSpec { pub title: String pub subtitle: String pub iconName: String pub rightText: String }` — Header or footer band metadata supporting dynamic `{page}` / `{pages}` substitution.
+- `pub struct ReportGroup { pub key: String pub rows: List[List[String]] pub aggregates: List[AggResult] }` — One grouped section containing detail rows and precomputed group footer aggregates.
+- `pub struct ReportPage { pub pageNumber: I64 pub totalPages: I64 pub headerText: String pub footerText: String pub rows: List[List[String]] }` — Paginated slice of detail rows carrying exact `pageNumber` / `totalPages`.
+- `pub struct ReportSection { pub heading: String pub body: String pub bullets: List[String] pub callout: String }` — Structured narrative section (heading, prose body, bullet points, and optional callout)
+- `pub struct ReportDocument { pub title: String pub author: String pub watermark: String pub iconName: String pub barcodeText: String pub headers: List[String] pub rows: List[List[String]] pub groupByCol: I64 pub rowsPerPage: I64 pub pageHeader: BandSpec pub pageFooter: BandSpec pub aggSpecs: List[AggColumn] pub chartSpec: Option[chart.ChartSpec] pub sections: List[ReportSection] }` — Declarative BI report document combining tabular data, structured sections, grouping,
+- `pub struct RenderedReport { pub format: String pub mimeType: String pub bytes: List[U8] }` — Binary output emitted by a `ReportRenderer`.
+- `pub trait ReportRenderer { fun FormatName(self) -> String fun MimeType(self) -> String fun Render(self, doc: ReportDocument) -> Result[RenderedReport,ReportError] }` — Dependency-inversion contract implemented by all 4 built-in report renderers.
+- `pub fun FormatPageToken(template: String, pageNum: I64, totalPages: I64) -> String` — Replaces `{page}` and `{pages}` placeholders inside header/footer text.
+- `pub fun ComputeAggregation(rows: List[List[String]], spec: AggColumn) -> Result[AggResult,ReportError]` — Computes exact `decimal.Decimal` aggregation over `rows` for `spec`.
+- `pub fun ReportDocument.FromDataFrame(title: String, df: dataframe.DataFrame) -> Result[ReportDocument,ReportError]` — Builds a `ReportDocument` directly from a `dataframe.DataFrame`.
+- `pub fun ReportDocument.Validate(self) -> Result[Unit,ReportError]` — Validates structural integrity of this report document before rendering.
+- `pub fun ReportDocument.ComputeGrandTotals(self) -> Result[List[AggResult],ReportError]` — Computes grand-total aggregations over all rows.
+- `pub fun ReportDocument.BuildGroups(self) -> Result[List[ReportGroup],ReportError]` — Partitions rows into ordered `ReportGroup`s with group-footer aggregations.
+- `pub fun ReportDocument.Paginate(self) -> Result[List[ReportPage],ReportError]` — Splits detail rows into pages with resolved dynamic `Page N of M` header/footer strings.
+- `pub struct ReportBuilder { /* private fields */ }` — Fluent builder for constructing validated `ReportDocument` instances with sections,
+- `pub fun ReportBuilder.New(title: String, headers: List[String]) -> ReportBuilder` — Starts a new report builder with `title` and column `headers`.
+- `pub fun ReportBuilder.Author(var self, author: String)` — Sets the document author metadata.
+- `pub fun ReportBuilder.Watermark(var self, watermark: String)` — Sets the watermark banner text.
+- `pub fun ReportBuilder.Icon(var self, iconName: String)` — Sets the header icon name from `lin-community/icons`.
+- `pub fun ReportBuilder.Barcode(var self, payload: String)` — Sets the Code128 barcode payload embedded in rendered output.
+- `pub fun ReportBuilder.AddRow(var self, row: List[String])` — Appends a single tabular detail row.
+- `pub fun ReportBuilder.AddRows(var self, rows: List[List[String]])` — Appends multiple tabular detail rows.
+- `pub fun ReportBuilder.GroupBy(var self, col: I64)` — Enables grouping by 0-based column index `col`.
+- `pub fun ReportBuilder.RowsPerPage(var self, n: I64)` — Sets deterministic pagination page size (`rowsPerPage`).
+- `pub fun ReportBuilder.HeaderBand(var self, band: BandSpec)` — Sets page header band specification.
+- `pub fun ReportBuilder.FooterBand(var self, band: BandSpec)` — Sets page footer band specification.
+- `pub fun ReportBuilder.AddAgg(var self, columnIndex: I64, label: String, op: AggOp)` — Adds an exact `decimal.Decimal` aggregation column specification.
+- `pub fun ReportBuilder.AddSection(var self, section: ReportSection)` — Appends a structured narrative section (`heading`, `body`, `bullets`, `callout`).
+- `pub fun ReportBuilder.Chart(var self, spec: chart.ChartSpec)` — Attaches an embedded `chart.ChartSpec`.
+- `pub fun ReportBuilder.Build(self) -> Result[ReportDocument,ReportError]` — Validates and returns the constructed `ReportDocument`.
+- `pub fun EscapeHtml(s: String) -> String` — Escapes untrusted HTML/XML text and attribute values (`&`, `<`, `>`, `"`, `'`) to prevent XSS.
+- `pub fun RenderBarcodeSvg(payload: String, height: I64) -> Result[String,ReportError]` — Renders a Code128 barcode as crisp inline `<svg>` bars.
+- `pub struct XlsxReportRenderer { pub sheetName: String }` — Real OOXML `.xlsx` report renderer powered by `xlsx.StreamWriter`.
+- `pub fun XlsxReportRenderer.New() -> XlsxReportRenderer` — Constructs an `XlsxReportRenderer`.
+- `pub fun XlsxReportRenderer.FormatName(self) -> String`
+- `pub fun XlsxReportRenderer.MimeType(self) -> String`
+- `pub fun XlsxReportRenderer.Render(self, doc: ReportDocument) -> Result[RenderedReport,ReportError]`
+- `pub struct PdfReportRenderer { pub fontName: String pub fontBytes: List[U8] }` — Real multi-page PDF report renderer powered by `pdf-gen`.
+- `pub fun PdfReportRenderer.New() -> PdfReportRenderer` — Constructs a `PdfReportRenderer` using Standard-14 `Helvetica`.
+- `pub fun PdfReportRenderer.NewWithFont(fontName: String, fontBytes: List[U8]) -> PdfReportRenderer` — Constructs a `PdfReportRenderer` using a supplied TrueType font.
+- `pub fun PdfReportRenderer.FormatName(self) -> String`
+- `pub fun PdfReportRenderer.MimeType(self) -> String`
+- `pub fun PdfReportRenderer.Render(self, doc: ReportDocument) -> Result[RenderedReport,ReportError]`
+- `pub struct HtmlReportRenderer {}` — XSS-safe self-contained HTML report renderer embedding structured sections, `chart` SVG,
+- `pub fun HtmlReportRenderer.New() -> HtmlReportRenderer` — Constructs an `HtmlReportRenderer`.
+- `pub fun HtmlReportRenderer.FormatName(self) -> String`
+- `pub fun HtmlReportRenderer.MimeType(self) -> String`
+- `pub fun HtmlReportRenderer.Render(self, doc: ReportDocument) -> Result[RenderedReport,ReportError]`
+- `pub struct MarkdownReportRenderer {}` — Deterministic GFM Markdown report renderer supporting structured sections, pipe-escaped
+- `pub fun MarkdownReportRenderer.New() -> MarkdownReportRenderer` — Constructs a `MarkdownReportRenderer`.
+- `pub fun MarkdownReportRenderer.FormatName(self) -> String`
+- `pub fun MarkdownReportRenderer.MimeType(self) -> String`
+- `pub fun MarkdownReportRenderer.Render(self, doc: ReportDocument) -> Result[RenderedReport,ReportError]`
+- `pub struct TableReportRenderer { pub style: table.Style }` — Aligned text/Markdown report renderer powered by `table.Table`.
+- `pub fun TableReportRenderer.New() -> TableReportRenderer` — Constructs a `TableReportRenderer` with the default `.Rounded` border style.
+- `pub fun TableReportRenderer.FormatName(self) -> String`
+- `pub fun TableReportRenderer.MimeType(self) -> String`
+- `pub fun TableReportRenderer.Render(self, doc: ReportDocument) -> Result[RenderedReport,ReportError]`
+

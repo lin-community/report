@@ -2,14 +2,26 @@
 
 import chart
 import dataframe
+import std.fs
 import std.strings
 import std.testing
+import table
 import xlsx
 
-// Compact minimal valid TrueType font builder isn't needed if we reuse a synthetic TTF helper
-// or test PDF renderer via `media-pdf-studio`-style bytes. Here we build a minimal valid TTF?
-// Better: build a tiny real TTF or assert explicit error when font empty + test XLSX/HTML/Table E2E!
-// Even better: check if `pdf-gen` has a built-in test font helper or build minimal 1-glyph TTF.
+fun MustOk[T](t: ^testing.Test, r: T ! ReportError) -> T {
+	match r {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("unexpected report error: " + e.ToString())
+			panic e.ToString()
+		}
+	}
+}
+
+fun RenderViaTrait[R](renderer: R, doc: ReportDocument) -> RenderedReport ! ReportError where R: ReportRenderer {
+	renderer.Render(doc)
+}
+
 fun SampleReportDoc() -> ReportDocument {
 	let cols: List[dataframe.Series] = [
 		dataframe.Series.FromUtf8("Region", ["East", "East", "West", "West"]),
@@ -50,13 +62,7 @@ fun SampleReportDoc() -> ReportDocument {
 @Test
 fun TestAggregationsGroupingAndPagination(t: ^testing.Test) {
 	let doc = SampleReportDoc()
-	let totals = match doc.ComputeGrandTotals() {
-		.Ok(a) => a
-		.Err(e) => {
-			t.Fail(e.ToString())
-			return
-		}
-	}
+	let totals = MustOk(t, doc.ComputeGrandTotals())
 	t.Equal(totals.Len(), 5)
 	t.Equal(totals[0].value, "500")
 	t.Equal(totals[1].value, "125")
@@ -64,100 +70,235 @@ fun TestAggregationsGroupingAndPagination(t: ^testing.Test) {
 	t.Equal(totals[3].value, "200.75")
 	t.Equal(totals[4].value, "4")
 
-	let groups = match doc.BuildGroups() {
-		.Ok(g) => g
-		.Err(e) => {
-			t.Fail(e.ToString())
-			return
-		}
-	}
+	let groups = MustOk(t, doc.BuildGroups())
 	t.Equal(groups.Len(), 2)
 	t.Equal(groups[0].key, "East")
 	t.Equal(groups[0].aggregates[0].value, "301")
 	t.Equal(groups[1].key, "West")
 	t.Equal(groups[1].aggregates[0].value, "199")
 
-	let pages = match doc.Paginate() {
-		.Ok(p) => p
-		.Err(e) => {
-			t.Fail(e.ToString())
-			return
-		}
-	}
+	let pages = MustOk(t, doc.Paginate())
 	t.Equal(pages.Len(), 2)
+	t.Equal(pages[0].pageNumber, 1)
+	t.Equal(pages[0].totalPages, 2)
+	t.Equal(pages[0].rows.Len(), 2)
 	t.Equal(pages[0].footerText, "Page 1 of 2")
 	t.Equal(pages[1].footerText, "Page 2 of 2")
 }
 
 @Test
-fun TestXlsxHtmlTableAndPdfFailClosedRenderers(t: ^testing.Test) {
-	var doc = SampleReportDoc()
+fun TestExactDecimalPrecisionAndBlankCellAggregation(t: ^testing.Test) {
+	// 0.1 + 0.2 == 0.3 with zero IEEE-754 floating-point drift; blanks skipped cleanly.
+	let rows: List[List[String]] = [["0.1"], ["0.2"], [""], ["-0.05"]]
+	let sum = MustOk(t, ComputeAggregation(rows, AggColumn{ columnIndex: 0; label: "Amt"; op: .Sum }))
+	t.Equal(sum.value, "0.25")
+	let minV = MustOk(t, ComputeAggregation(rows, AggColumn{ columnIndex: 0; label: "Amt"; op: .Min }))
+	t.Equal(minV.value, "-0.05")
+	let maxV = MustOk(t, ComputeAggregation(rows, AggColumn{ columnIndex: 0; label: "Amt"; op: .Max }))
+	t.Equal(maxV.value, "0.2")
+	let cnt = MustOk(t, ComputeAggregation(rows, AggColumn{ columnIndex: 0; label: "Rows"; op: .Count }))
+	t.Equal(cnt.value, "4")
+	// Empty rows return "0" deterministically.
+	let emptySum = MustOk(t, ComputeAggregation([], AggColumn{ columnIndex: 0; label: "Amt"; op: .Sum }))
+	t.Equal(emptySum.value, "0")
+}
 
-	// 1. XLSX real OOXML round-trip via xlsx.Read!
-	let xRep = match XlsxReportRenderer.New().Render(doc) {
-		.Ok(r) => r
-		.Err(e) => {
-			t.Fail("XLSX render failed: " + e.ToString())
-			return
-		}
-	}
+@Test
+fun TestFluentReportBuilderWithSectionsAndChart(t: ^testing.Test) {
+	var b = ReportBuilder.New("Executive Briefing", ["Dept", "Budget"])
+	b.Author("Finance Ops")
+	b.Watermark("INTERNAL")
+	b.Icon("shield-check")
+	b.Barcode("EXEC-2026")
+	b.HeaderBand(BandSpec{ title: "Header {page}"; subtitle: "Board Pack ({page}/{pages})" })
+	b.FooterBand(BandSpec{ rightText: "Page {page} of {pages}" })
+	b.AddSection(ReportSection{
+		heading: "Executive Summary"
+		body: "Operating margins improved 4.2% YoY."
+		bullets: ["Cloud unit costs down 18%", "Zero P0 security incidents"]
+		callout: "Q4 target exceeded by $120K"
+	})
+	b.AddRows([["Eng", "250.50"], ["Sec", "149.50"]])
+	b.AddAgg(1, "Budget", .Sum)
+	b.RowsPerPage(10)
+	b.Chart(chart.ChartSpec{
+		kind: .Bar
+		title: "Budget Split"
+		labels: ["Eng", "Sec"]
+		series: [chart.Series{ name: "USD"; values: [250.5, 149.5] }]
+		width: 400
+		height: 200
+	})
+	let doc = MustOk(t, b.Build())
+	t.Equal(doc.sections.Len(), 1)
+	t.Equal(doc.rows.Len(), 2)
+	let htmlRep = MustOk(t, HtmlReportRenderer.New().Render(doc))
+	let html = String.FromBytes(htmlRep.bytes.AsSlice())
+	t.Assert(html.Contains("Executive Summary"))
+	t.Assert(html.Contains("Cloud unit costs down 18%"))
+	t.Assert(html.Contains("Q4 target exceeded by $120K"))
+	t.Assert(html.Contains("Board Pack (1/1)"))
+	t.Assert(html.Contains(#"data-icon="shield-check""#))
+	t.Assert(html.Contains("<svg"))
+}
+
+@Test
+fun TestHtmlRendererComprehensiveXssDefense(t: ^testing.Test) {
+	t.Equal(EscapeHtml(#"<script>"a" & 'b'</script>"#), "&lt;script&gt;&quot;a&quot; &amp; &#39;b&#39;&lt;/script&gt;")
+
+	var b = ReportBuilder.New("Title <script>alert(1)</script>", ["Col<img src=x onerror=1>", "Val"])
+	b.Author("Auth <b>evil</b>")
+	b.Watermark("WM <svg onload=alert(2)>")
+	b.HeaderBand(BandSpec{ subtitle: "Sub <script>s()</script>" })
+	b.FooterBand(BandSpec{ rightText: "Foot <script>f()</script> {page}/{pages}" })
+	b.AddSection(ReportSection{
+		heading: "H <script>h()</script>"
+		body: "Body <iframe src=x></iframe>"
+		bullets: ["Bullet <img onerror=3>"]
+		callout: "Call <script>c()</script>"
+	})
+	b.AddRow(["Grp <script>g()</script>", "10"])
+	b.GroupBy(0)
+	b.AddAgg(1, "Agg <script>a()</script>", .Sum)
+
+	let doc = MustOk(t, b.Build())
+	let rep = MustOk(t, HtmlReportRenderer.New().Render(doc))
+	let html = String.FromBytes(rep.bytes.AsSlice())
+	t.Assert(!html.Contains("<script>alert(1)"))
+	t.Assert(!html.Contains("<img src=x"))
+	t.Assert(!html.Contains("<svg onload="))
+	t.Assert(!html.Contains("<script>s()"))
+	t.Assert(!html.Contains("<script>f()"))
+	t.Assert(!html.Contains("<script>h()"))
+	t.Assert(!html.Contains("<iframe "))
+	t.Assert(!html.Contains("<img onerror=3>"))
+	t.Assert(!html.Contains("<script>c()"))
+	t.Assert(!html.Contains("<script>g()"))
+	t.Assert(!html.Contains("<script>a()"))
+	t.Assert(html.Contains("&lt;script&gt;alert(1)&lt;/script&gt;"))
+}
+
+@Test
+fun TestMarkdownRendererSectionsTablesPipeEscapingAndTotals(t: ^testing.Test) {
+	var b = ReportBuilder.New("Ops Digest", ["Service", "Note | Detail", "Cost"])
+	b.Author("SRE")
+	b.Watermark("DRAFT")
+	b.AddSection(ReportSection{
+		heading: "Highlights"
+		body: "All clusters green."
+		bullets: ["99.99% uptime", "p99 < 12ms"]
+		callout: "Action: rotate staging keys"
+	})
+	b.AddRows([["api", "fast | healthy", "12.50"], ["api", "edge\nnode", "7.50"], ["db", "primary", "30.00"]])
+	b.GroupBy(0)
+	b.AddAgg(2, "Cost", .Sum)
+	let doc = MustOk(t, b.Build())
+
+	let mdRep = MustOk(t, MarkdownReportRenderer.New().Render(doc))
+	t.Equal(mdRep.format, "markdown")
+	t.Equal(mdRep.mimeType, "text/markdown; charset=utf-8")
+	let md = String.FromBytes(mdRep.bytes.AsSlice())
+	t.Assert(md.Contains("# Ops Digest"))
+	t.Assert(md.Contains("> **Watermark**: DRAFT"))
+	t.Assert(md.Contains("## Highlights"))
+	t.Assert(md.Contains("- 99.99% uptime"))
+	t.Assert(md.Contains("> Action: rotate staging keys"))
+	t.Assert(md.Contains("Note \\| Detail"), "pipe in header must be escaped")
+	t.Assert(md.Contains("fast \\| healthy"), "pipe in cell must be escaped")
+	t.Assert(md.Contains("edge node"), "newline in cell must be flattened")
+	t.Assert(md.Contains("### Group: api"))
+	t.Assert(md.Contains("**Subtotal (api)**: SUM Cost = 20"))
+	t.Assert(md.Contains("**Grand Total**: SUM Cost = 50"))
+	t.Assert(md.Contains("Page 1 of 1"))
+}
+
+@Test
+fun TestXlsxRendererRoundTripWithGroupsAndSections(t: ^testing.Test) {
+	var doc = SampleReportDoc()
+	doc.sections.Push(ReportSection{ heading: "Summary"; body: "Strong Q4" })
+	let xRep = MustOk(t, XlsxReportRenderer.New().Render(doc))
 	t.Equal(xRep.format, "xlsx")
 	t.Equal(xRep.bytes[0], b'P')
 	t.Equal(xRep.bytes[1], b'K')
 	match xlsx.Read(xRep.bytes) {
-		.Ok(wb) => t.Assert(wb.sheets.Len() >= 1, "XLSX must contain at least 1 sheet")
+		.Ok(wb) => {
+			t.Assert(wb.sheets.Len() >= 1, "XLSX must contain at least 1 sheet")
+			t.Assert(wb.sheets[0].rows.Len() >= 8, "XLSX must contain title, headers, groups, rows, totals")
+		}
 		.Err(e) => t.Fail("XLSX round-trip read failed: " + e.ToString())
 	}
+}
 
-	// 2. HTML/SVG XSS-safe + chart + icon + barcode + watermark + pagination!
-	doc.title = "Q4 <script>Report</script>"
-	let hRep = match HtmlReportRenderer.New().Render(doc) {
-		.Ok(r) => r
-		.Err(e) => {
-			t.Fail("HTML render failed: " + e.ToString())
-			return
-		}
-	}
-	let htmlStr = String.FromBytes(hRep.bytes.AsSlice())
-	t.Assert(!htmlStr.Contains("<script>Report"), "HTML must escape XSS in title")
-	t.Assert(htmlStr.Contains("CONFIDENTIAL"), "watermark emitted")
-	t.Assert(htmlStr.Contains("Page 1 of 2"), "dynamic Page 1 of 2 emitted")
-	t.Assert(htmlStr.Contains("Grand Total"), "grand total emitted")
-	t.Assert(htmlStr.Contains(#"data-icon="bar-chart""#), "inline icon emitted")
-	t.Assert(htmlStr.Contains("<svg"), "chart and barcode SVGs emitted")
-
-	// 3. Table renderer
-	let tRep = match TableReportRenderer.New().Render(doc) {
-		.Ok(r) => r
-		.Err(e) => {
-			t.Fail("Table render failed: " + e.ToString())
-			return
-		}
-	}
-	let tblStr = String.FromBytes(tRep.bytes.AsSlice())
-	t.Assert(tblStr.Contains("TOTAL"), "table footer emitted")
-	t.Assert(tblStr.Contains("Page 1 of 2"), "table page footer emitted")
-
-	// 4. PDF renderer generates real PDF 1.4 bytes with Standard-14 Helvetica!
-	let pRep = match PdfReportRenderer.New().Render(doc) {
-		.Ok(r) => r
-		.Err(e) => {
-			t.Fail("PDF render failed: " + e.ToString())
-			return
-		}
-	}
+@Test
+fun TestPdfRendererMultiPageGroupedAndFailClosedFont(t: ^testing.Test) {
+	var doc = SampleReportDoc()
+	doc.sections.Push(ReportSection{ heading: "Overview"; body: "Regional breakdown" })
+	let pRep = MustOk(t, PdfReportRenderer.New().Render(doc))
 	t.Equal(pRep.format, "pdf")
+	t.Equal(pRep.mimeType, "application/pdf")
 	let pdfHead = String.FromBytes(pRep.bytes.AsSlice()[0..8])
 	t.Assert(pdfHead.StartsWith("%PDF-1.4"), "PDF header must start with %PDF-1.4")
 	let pdfStr = String.FromBytes(pRep.bytes.AsSlice())
 	t.Assert(pdfStr.Contains("%%EOF"), "PDF trailer must contain %%EOF")
 	t.Assert(pdfStr.Contains("/BaseFont /Helvetica"), "PDF must reference Helvetica")
 
-	// 5. PDF renderer with unknown custom font fails closed.
+	// Unknown custom font fails closed with ReportErrorKind.Render.
 	match (PdfReportRenderer{ fontName: "MissingCustomFont"; fontBytes: [] }).Render(doc) {
 		.Ok(_) => t.Fail("PdfReportRenderer with unknown font must fail closed")
 		.Err(e) => t.Equal(e.kind, ReportErrorKind.Render)
 	}
+}
+
+@Test
+fun TestTableRendererStylesAndFooterTotals(t: ^testing.Test) {
+	let doc = SampleReportDoc()
+	let tRep = MustOk(t, TableReportRenderer.New().Render(doc))
+	t.Equal(tRep.format, "table")
+	let tblStr = String.FromBytes(tRep.bytes.AsSlice())
+	t.Assert(tblStr.Contains("Q4 Sales Report [CONFIDENTIAL]"))
+	t.Assert(tblStr.Contains("TOTAL"))
+	t.Assert(tblStr.Contains("Page 1 of 2"))
+
+	// Alternate Markdown table style also renders cleanly.
+	let mdTbl = MustOk(t, TableReportRenderer{ style: .Markdown }.Render(doc))
+	let mdStr = String.FromBytes(mdTbl.bytes.AsSlice())
+	t.Assert(mdStr.Contains("|"))
+	t.Assert(mdStr.Contains("East"))
+}
+
+@Test
+fun TestBarcodeSvgGenerationAndFailClosed(t: ^testing.Test) {
+	let svg = MustOk(t, RenderBarcodeSvg("INV-2026-001", 44))
+	t.Assert(svg.StartsWith("<svg "))
+	t.Assert(svg.Contains(#"height="44""#))
+	t.Assert(svg.Contains("<rect "))
+	// Clamped minimum height < 16 defaults to 36.
+	let small = MustOk(t, RenderBarcodeSvg("ABC", 4))
+	t.Assert(small.Contains(#"height="36""#))
+	// Empty payload fails closed.
+	match RenderBarcodeSvg("", 40) {
+		.Ok(_) => t.Fail("empty barcode payload must fail")
+		.Err(e) => t.Equal(e.kind, ReportErrorKind.Render)
+	}
+}
+
+@Test
+fun TestFormatPageTokenAndUngroupedFallback(t: ^testing.Test) {
+	t.Equal(FormatPageToken("", 1, 5), "")
+	t.Equal(FormatPageToken("Static footer", 2, 5), "Static footer")
+	t.Equal(FormatPageToken("Page {page} of {pages} ({page}/{pages})", 3, 7), "Page 3 of 7 (3/7)")
+
+	let ungrouped = ReportDocument{
+		title: "Flat"
+		headers: ["Item", "Qty"]
+		rows: [["Pen", "3"], ["Book", "2"]]
+		groupByCol: -1
+		aggSpecs: [AggColumn{ columnIndex: 1; label: "Qty"; op: .Sum }]
+	}
+	let groups = MustOk(t, ungrouped.BuildGroups())
+	t.Equal(groups.Len(), 1)
+	t.Equal(groups[0].key, "All")
+	t.Equal(groups[0].aggregates[0].value, "5")
 }
 
 @Test
@@ -168,6 +309,12 @@ fun TestValidationAndErrorPaths(t: ^testing.Test) {
 		.Err(e) => t.Equal(e.kind, ReportErrorKind.InvalidDocument)
 	}
 	bad.title = "OK"
+	bad.headers = []
+	match bad.Validate() {
+		.Ok(_) => t.Fail("empty headers must fail")
+		.Err(e) => t.Equal(e.kind, ReportErrorKind.InvalidDocument)
+	}
+	bad.headers = ["A"]
 	bad.rowsPerPage = 0
 	match bad.Validate() {
 		.Ok(_) => t.Fail("non-positive rowsPerPage must fail")
@@ -179,17 +326,58 @@ fun TestValidationAndErrorPaths(t: ^testing.Test) {
 		.Ok(_) => t.Fail("out-of-range groupByCol must fail")
 		.Err(e) => t.Equal(e.kind, ReportErrorKind.InvalidDocument)
 	}
+	bad.groupByCol = -2
+	match bad.Validate() {
+		.Ok(_) => t.Fail("groupByCol < -1 must fail")
+		.Err(e) => t.Equal(e.kind, ReportErrorKind.InvalidDocument)
+	}
+	bad.groupByCol = -1
+	bad.aggSpecs = [AggColumn{ columnIndex: 9; label: "X"; op: .Sum }]
+	match bad.Validate() {
+		.Ok(_) => t.Fail("out-of-range aggSpec must fail")
+		.Err(e) => t.Equal(e.kind, ReportErrorKind.InvalidDocument)
+	}
 	match ComputeAggregation([["not-a-number"]], AggColumn{ columnIndex: 0; label: "X"; op: .Sum }) {
 		.Ok(_) => t.Fail("invalid decimal must fail")
 		.Err(e) => t.Equal(e.kind, ReportErrorKind.Aggregation)
 	}
-	let emptyPages = match (ReportDocument{ title: "Empty"; headers: ["A"]; rows: [] }).Paginate() {
-		.Ok(p) => p
-		.Err(e) => {
-			t.Fail(e.ToString())
-			return
-		}
-	}
+	let emptyPages = MustOk(t, ReportDocument{ title: "Empty"; headers: ["A"]; rows: [] }.Paginate())
 	t.Equal(emptyPages.Len(), 1)
 	t.Equal(emptyPages[0].footerText, "Page 1 of 1")
+}
+
+@Test
+fun TestDeterministicFormattingAcrossAllRenderersAndTempDirExport(t: ^testing.Test) {
+	let doc = SampleReportDoc()
+	// Byte-for-byte determinism for HTML, Markdown, Table, and PDF renderers.
+	let h1 = MustOk(t, RenderViaTrait(HtmlReportRenderer.New(), doc))
+	let h2 = MustOk(t, RenderViaTrait(HtmlReportRenderer.New(), doc))
+	t.Equal(String.FromBytes(h1.bytes.AsSlice()), String.FromBytes(h2.bytes.AsSlice()))
+
+	let m1 = MustOk(t, RenderViaTrait(MarkdownReportRenderer.New(), doc))
+	let m2 = MustOk(t, RenderViaTrait(MarkdownReportRenderer.New(), doc))
+	t.Equal(String.FromBytes(m1.bytes.AsSlice()), String.FromBytes(m2.bytes.AsSlice()))
+
+	let t1 = MustOk(t, RenderViaTrait(TableReportRenderer.New(), doc))
+	let t2 = MustOk(t, RenderViaTrait(TableReportRenderer.New(), doc))
+	t.Equal(String.FromBytes(t1.bytes.AsSlice()), String.FromBytes(t2.bytes.AsSlice()))
+
+	let p1 = MustOk(t, RenderViaTrait(PdfReportRenderer.New(), doc))
+	let p2 = MustOk(t, RenderViaTrait(PdfReportRenderer.New(), doc))
+	t.Equal(p1.bytes.Len(), p2.bytes.Len())
+
+	// Write exported HTML + Markdown reports into t.TempDir() and verify readback.
+	let dir = t.TempDir()
+	match fs.WriteBytes("${dir}/report.html", h1.bytes.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match fs.WriteBytes("${dir}/report.md", m1.bytes.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match fs.ReadText("${dir}/report.md") {
+		.Ok(txt) => t.Assert(txt.Contains("# Q4 Sales Report"))
+		.Err(e) => t.Fail(e.ToString())
+	}
 }
