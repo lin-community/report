@@ -1,0 +1,564 @@
+//! Four production `ReportRenderer` implementations:
+//! - `XlsxReportRenderer`: real `.xlsx` workbook via `xlsx.StreamWriter`
+//! - `PdfReportRenderer`: real multi-page PDF via `pdf_gen.PdfDoc`
+//! - `HtmlReportRenderer`: XSS-safe HTML with inline SVG chart, `icons`, Code128 barcode & watermark
+//! - `TableReportRenderer`: aligned terminal table report via `table.Table`
+
+import barcode
+import chart
+import decimal
+import icons
+import pdf_gen
+import std.strings
+import table
+import xlsx
+
+fun EscapeHtml(s: String) -> String {
+	let bs = s.Bytes()
+	let sb = StringBuilder.WithCapacity(bs.Len())
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b == b'&' {
+			sb.Append("&amp;")
+		} else if b == b'<' {
+			sb.Append("&lt;")
+		} else if b == b'>' {
+			sb.Append("&gt;")
+		} else if b == b'"' {
+			sb.Append("&quot;")
+		} else if b == b'\'' {
+			sb.Append("&#39;")
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+/// Renders a Code128 barcode as crisp inline `<svg>` bars.
+pub fun RenderBarcodeSvg(payload: String, height: I64) -> String ! ReportError {
+	let code = match barcode.EncodeCode128(payload) {
+		.Ok(c) => c
+		.Err(e) => return .Err(ReportError.New(.Render, "barcode encode failed: " + e.ToString()))
+	}
+	let h = if height < 16 { 36 } else { height }
+	let n = code.modules.Len()
+	let barW: I64 = 2
+	let totalW = n * barW + 16
+	let sb = StringBuilder.New()
+	sb.Append(#"<svg xmlns="http://www.w3.org/2000/svg" width=""#)
+	sb.Append(totalW.ToString())
+	sb.Append(#"" height=""#)
+	sb.Append(h.ToString())
+	sb.Append(#"" viewBox="0 0 "#)
+	sb.Append(totalW.ToString())
+	sb.Append(" ")
+	sb.Append(h.ToString())
+	sb.Append(##""><rect width="100%" height="100%" fill="#ffffff"/>"##)
+	var i: I64 = 0
+	for i < n {
+		if code.modules[i] {
+			let x = 8 + i * barW
+			sb.Append("<rect x=\"")
+			sb.Append(x.ToString())
+			sb.Append(#"" y="4" width=""#)
+			sb.Append(barW.ToString())
+			sb.Append(#"" height=""#)
+			sb.Append((h - 8).ToString())
+			sb.Append(##"" fill="#0f172a"/>"##)
+		}
+		i += 1
+	}
+	sb.Append("</svg>")
+	.Ok(sb.Build())
+}
+
+// --- 1. XLSX Renderer ---
+
+/// Real OOXML `.xlsx` report renderer powered by `xlsx.StreamWriter`.
+pub struct XlsxReportRenderer {
+	pub sheetName: String = "Report"
+}
+
+def XlsxReportRenderer {
+	/// Constructs an `XlsxReportRenderer`.
+	pub fun New() -> XlsxReportRenderer {
+		XlsxReportRenderer{}
+	}
+}
+
+def XlsxReportRenderer: ReportRenderer {
+	pub fun FormatName(self) -> String {
+		_ = self
+		"xlsx"
+	}
+
+	pub fun MimeType(self) -> String {
+		_ = self
+		"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	}
+
+	pub fun Render(self, doc: ReportDocument) -> RenderedReport ! ReportError {
+		try doc.Validate()
+		let groups = try doc.BuildGroups()
+		let totals = try doc.ComputeGrandTotals()
+
+		var w = xlsx.StreamWriter.New()
+		let cols: List[xlsx.ColWidthSpec] = []
+		var ci: I64 = 0
+		for ci < doc.headers.Len() {
+			cols.Push(xlsx.ColWidthSpec{ minCol: ci + 1; maxCol: ci + 1; width: 18.0 })
+			ci += 1
+		}
+		let merges: List[xlsx.MergeRange] = []
+		if doc.headers.Len() > 1 {
+			merges.Push(xlsx.MergeRange{
+				startRow: 1
+				startCol: 1
+				endRow: 1
+				endCol: doc.headers.Len()
+			})
+		}
+		match w.BeginSheet(self.sheetName, cols, merges) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(ReportError.New(.Render, "xlsx BeginSheet: " + e.ToString()))
+		}
+		var rowNum: I64 = 1
+		match w.WriteRow(rowNum, [.Str(doc.title)]) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(ReportError.New(.Render, e.ToString()))
+		}
+		rowNum += 1
+		if doc.watermark.Len() > 0 {
+			_ = w.WriteRow(rowNum, [.Str("Watermark: " + doc.watermark)])
+			rowNum += 1
+		}
+		let hdrCells: List[xlsx.CellValue] = []
+		ci = 0
+		for ci < doc.headers.Len() {
+			hdrCells.Push(.Str(doc.headers[ci]))
+			ci += 1
+		}
+		_ = w.WriteRow(rowNum, hdrCells)
+		rowNum += 1
+
+		var gi: I64 = 0
+		for gi < groups.Len() {
+			let g = groups[gi]
+			if doc.groupByCol >= 0 {
+				_ = w.WriteRow(rowNum, [.Str("Group: " + g.key)])
+				rowNum += 1
+			}
+			var ri: I64 = 0
+			for ri < g.rows.Len() {
+				let r = g.rows[ri]
+				let cells: List[xlsx.CellValue] = []
+				ci = 0
+				for ci < r.Len() {
+					let raw = r[ci]
+					match decimal.Decimal.Parse(raw) {
+						.Ok(d) => {
+							_ = d
+							match F64.Parse(raw) {
+								.Some(f) => cells.Push(.Num(f))
+								.None => cells.Push(.Str(raw))
+							}
+						}
+						.Err(_) => cells.Push(.Str(raw))
+					}
+					ci += 1
+				}
+				_ = w.WriteRow(rowNum, cells)
+				rowNum += 1
+				ri += 1
+			}
+			if doc.groupByCol >= 0 && g.aggregates.Len() > 0 {
+				let sumCells: List[xlsx.CellValue] = [.Str("Subtotal (" + g.key + ")")]
+				var ai: I64 = 0
+				for ai < g.aggregates.Len() {
+					let a = g.aggregates[ai]
+					sumCells.Push(.Str(a.op.Label() + " " + a.label + ": " + a.value))
+					ai += 1
+				}
+				_ = w.WriteRow(rowNum, sumCells)
+				rowNum += 1
+			}
+			gi += 1
+		}
+
+		if totals.Len() > 0 {
+			let totalCells: List[xlsx.CellValue] = [.Str("Grand Total")]
+			var ai: I64 = 0
+			for ai < totals.Len() {
+				let a = totals[ai]
+				totalCells.Push(.Str(a.op.Label() + " " + a.label + ": " + a.value))
+				ai += 1
+			}
+			_ = w.WriteRow(rowNum, totalCells)
+		}
+		match w.EndSheet() {
+			.Ok(_) => {}
+			.Err(e) => return .Err(ReportError.New(.Render, "xlsx EndSheet: " + e.ToString()))
+		}
+		let bytes = match w.Finish() {
+			.Ok(b) => b
+			.Err(e) => return .Err(ReportError.New(.Render, "xlsx Finish: " + e.ToString()))
+		}
+		.Ok(RenderedReport{ format: self.FormatName(); mimeType: self.MimeType(); bytes: bytes })
+	}
+}
+
+// --- 2. PDF Renderer ---
+
+/// Real multi-page PDF report renderer powered by `pdf-gen`.
+/// Defaults to Standard-14 `Helvetica`; use `NewWithFont` to embed custom TrueType/CJK fonts.
+pub struct PdfReportRenderer {
+	pub fontName: String = "Helvetica"
+	pub fontBytes: List[U8] = []
+}
+
+def PdfReportRenderer {
+	/// Constructs a `PdfReportRenderer` using Standard-14 `Helvetica`.
+	pub fun New() -> PdfReportRenderer {
+		PdfReportRenderer{}
+	}
+
+	/// Constructs a `PdfReportRenderer` using a supplied TrueType font.
+	pub fun NewWithFont(fontName: String, fontBytes: List[U8]) -> PdfReportRenderer {
+		PdfReportRenderer{ fontName: fontName; fontBytes: fontBytes }
+	}
+}
+
+def PdfReportRenderer: ReportRenderer {
+	pub fun FormatName(self) -> String {
+		_ = self
+		"pdf"
+	}
+
+	pub fun MimeType(self) -> String {
+		_ = self
+		"application/pdf"
+	}
+
+	pub fun Render(self, doc: ReportDocument) -> RenderedReport ! ReportError {
+		try doc.Validate()
+		let totals = try doc.ComputeGrandTotals()
+		var pdfDoc = match pdf_gen.PdfDoc.New(pdf_gen.PdfLimits.Default()) {
+			.Ok(d) => d
+			.Err(e) => return .Err(ReportError.New(.Render, "PdfDoc.New: " + e.ToString()))
+		}
+		pdfDoc.SetTitle(doc.title)
+		pdfDoc.SetAuthor(doc.author)
+		pdfDoc.SetCompression(true)
+		let useFontName = if self.fontName.Len() > 0 {
+			self.fontName
+		} else {
+			"Helvetica"
+		}
+		if self.fontBytes.Len() > 0 {
+			match pdfDoc.AddFont(useFontName, self.fontBytes) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(ReportError.New(.Render, "AddFont: " + e.ToString()))
+			}
+		}
+		match pdfDoc.UseFont(useFontName) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(ReportError.New(.Render, "UseFont: " + e.ToString()))
+		}
+		let colCount = doc.headers.Len()
+		let availW = 523.0
+		let colW = availW / colCount as F64
+		let widths: List[F64] = []
+		var ci: I64 = 0
+		for ci < colCount {
+			widths.Push(colW)
+			ci += 1
+		}
+		let allRows: List[List[String]] = []
+		var ri: I64 = 0
+		for ri < doc.rows.Len() {
+			allRows.Push(doc.rows[ri])
+			ri += 1
+		}
+		if totals.Len() > 0 {
+			let sumRow: List[String] = []
+			ci = 0
+			for ci < colCount {
+				if ci == 0 {
+					sumRow.Push("TOTAL")
+				} else if ci - 1 < totals.Len() {
+					let a = totals[ci - 1]
+					sumRow.Push(a.op.Label() + " " + a.value)
+				} else {
+					sumRow.Push("")
+				}
+				ci += 1
+			}
+			allRows.Push(sumRow)
+		}
+		let footerSb = StringBuilder.New()
+		if doc.watermark.Len() > 0 {
+			footerSb.Append("[")
+			footerSb.Append(doc.watermark)
+			footerSb.Append("] ")
+		}
+		footerSb.Append(doc.author)
+		let spec = pdf_gen.TableSpec{
+			headers: doc.headers
+			rows: allRows
+			colWidths: widths
+			fontName: useFontName
+			fontSize: 9.5
+			headerFontSize: 10.0
+			marginPt: 36.0
+			rowPaddingPt: 5.0
+			lineHeightFactor: 1.45
+			headerText: doc.title
+			footerText: footerSb.Build()
+			showPageNumbers: true
+		}
+		match pdfDoc.AddTable(pdf_gen.PageSize.A4(), spec) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(ReportError.New(.Render, "AddTable: " + e.ToString()))
+		}
+		let bytes = match pdfDoc.Render() {
+			.Ok(b) => b
+			.Err(e) => return .Err(ReportError.New(.Render, "PdfDoc.Render: " + e.ToString()))
+		}
+		.Ok(RenderedReport{ format: self.FormatName(); mimeType: self.MimeType(); bytes: bytes })
+	}
+}
+
+// --- 3. HTML/SVG Renderer ---
+
+/// XSS-safe self-contained HTML report renderer embedding `chart` SVG, `icons` SVG,
+/// Code128 barcode SVG, watermark overlay, group subtotals, and dynamic `Page N of M` bands.
+pub struct HtmlReportRenderer {}
+
+def HtmlReportRenderer {
+	/// Constructs an `HtmlReportRenderer`.
+	pub fun New() -> HtmlReportRenderer {
+		HtmlReportRenderer{}
+	}
+}
+
+def HtmlReportRenderer: ReportRenderer {
+	pub fun FormatName(self) -> String {
+		_ = self
+		"html"
+	}
+
+	pub fun MimeType(self) -> String {
+		_ = self
+		"text/html; charset=utf-8"
+	}
+
+	pub fun Render(self, doc: ReportDocument) -> RenderedReport ! ReportError {
+		try doc.Validate()
+		let groups = try doc.BuildGroups()
+		let totals = try doc.ComputeGrandTotals()
+		let pages = try doc.Paginate()
+		let totalPages = pages.Len()
+
+		let sb = StringBuilder.New()
+		sb.Append(#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>"#)
+		sb.Append(EscapeHtml(doc.title))
+		sb.Append("</title><style>")
+		sb.Append("body{font-family:system-ui,sans-serif;margin:24px;color:#0f172a;background:#f8fafc}")
+		sb.Append(".watermark{position:fixed;top:40%;left:20%;font-size:48px;color:rgba(15,23,42,.06);transform:rotate(-25deg);pointer-events:none}")
+		sb.Append("header,footer{display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #0ea5e9;padding:8px 0}")
+		sb.Append("table{width:100%;border-collapse:collapse;margin:16px 0;background:#fff}")
+		sb.Append("th,td{border:1px solid #cbd5e1;padding:6px 10px;text-align:left;font-size:13px}")
+		sb.Append("th{background:#e2e8f0}.group{background:#f1f5f9;font-weight:600}.total{background:#e0f2fe;font-weight:700}")
+		sb.Append("</style></head><body>")
+		if doc.watermark.Len() > 0 {
+			sb.Append(#"<div class="watermark">"#)
+			sb.Append(EscapeHtml(doc.watermark))
+			sb.Append("</div>")
+		}
+		sb.Append(#"<header><div style="display:flex;align-items:center;gap:8px">"#)
+		if let .Some(iconSvg) = icons.RenderSvg(doc.iconName, 22, "#0ea5e9", 2.0) {
+			sb.Append(iconSvg)
+		}
+		sb.Append("<strong>")
+		sb.Append(EscapeHtml(doc.title))
+		sb.Append("</strong></div><span>")
+		sb.Append(EscapeHtml(FormatPageToken(doc.pageFooter.rightText, 1, totalPages)))
+		sb.Append("</span></header>")
+
+		if let .Some(cs) = doc.chartSpec {
+			match chart.RenderSvg(cs) {
+				.Ok(svgStr) => {
+					sb.Append(#"<section class="chart">"#)
+					sb.Append(svgStr)
+					sb.Append("</section>")
+				}
+				.Err(e) => return .Err(ReportError.New(.Render, "chart RenderSvg: " + e.ToString()))
+			}
+		}
+
+		sb.Append("<table><thead><tr>")
+		var ci: I64 = 0
+		for ci < doc.headers.Len() {
+			sb.Append("<th>")
+			sb.Append(EscapeHtml(doc.headers[ci]))
+			sb.Append("</th>")
+			ci += 1
+		}
+		sb.Append("</tr></thead><tbody>")
+		var gi: I64 = 0
+		for gi < groups.Len() {
+			let g = groups[gi]
+			if doc.groupByCol >= 0 {
+				sb.Append(#"<tr class="group"><td colspan=""#)
+				sb.Append(doc.headers.Len().ToString())
+				sb.Append("\">Group: ")
+				sb.Append(EscapeHtml(g.key))
+				sb.Append("</td></tr>")
+			}
+			var ri: I64 = 0
+			for ri < g.rows.Len() {
+				let row = g.rows[ri]
+				sb.Append("<tr>")
+				ci = 0
+				for ci < doc.headers.Len() {
+					sb.Append("<td>")
+					if ci < row.Len() {
+						sb.Append(EscapeHtml(row[ci]))
+					}
+					sb.Append("</td>")
+					ci += 1
+				}
+				sb.Append("</tr>")
+				ri += 1
+			}
+			if doc.groupByCol >= 0 && g.aggregates.Len() > 0 {
+				sb.Append(#"<tr class="group"><td colspan=""#)
+				sb.Append(doc.headers.Len().ToString())
+				sb.Append("\">Subtotal: ")
+				var ai: I64 = 0
+				for ai < g.aggregates.Len() {
+					let a = g.aggregates[ai]
+					if ai > 0 {
+						sb.Append(" | ")
+					}
+					sb.Append(EscapeHtml(a.op.Label() + " " + a.label + "=" + a.value))
+					ai += 1
+				}
+				sb.Append("</td></tr>")
+			}
+			gi += 1
+		}
+		if totals.Len() > 0 {
+			sb.Append(#"<tr class="total"><td colspan=""#)
+			sb.Append(doc.headers.Len().ToString())
+			sb.Append("\">Grand Total: ")
+			var ai: I64 = 0
+			for ai < totals.Len() {
+				let a = totals[ai]
+				if ai > 0 {
+					sb.Append(" | ")
+				}
+				sb.Append(EscapeHtml(a.op.Label() + " " + a.label + "=" + a.value))
+				ai += 1
+			}
+			sb.Append("</td></tr>")
+		}
+		sb.Append("</tbody></table>")
+
+		if doc.barcodeText.Len() > 0 {
+			let bcSvg = try RenderBarcodeSvg(doc.barcodeText, 40)
+			sb.Append(#"<div class="barcode">"#)
+			sb.Append(bcSvg)
+			sb.Append("</div>")
+		}
+		sb.Append("<footer><span>")
+		sb.Append(EscapeHtml(doc.author))
+		sb.Append("</span><span>")
+		sb.Append(EscapeHtml(FormatPageToken(doc.pageFooter.rightText, totalPages, totalPages)))
+		sb.Append("</span></footer></body></html>")
+
+		.Ok(RenderedReport{
+			format: self.FormatName()
+			mimeType: self.MimeType()
+			bytes: sb.Build().Bytes().ToList()
+		})
+	}
+}
+
+// --- 4. Terminal Table Renderer ---
+
+/// Aligned text/Markdown report renderer powered by `table.Table`.
+pub struct TableReportRenderer {
+	pub style: table.Style = .Rounded
+}
+
+def TableReportRenderer {
+	/// Constructs a `TableReportRenderer` with the default `.Rounded` border style.
+	pub fun New() -> TableReportRenderer {
+		TableReportRenderer{}
+	}
+}
+
+def TableReportRenderer: ReportRenderer {
+	pub fun FormatName(self) -> String {
+		_ = self
+		"table"
+	}
+
+	pub fun MimeType(self) -> String {
+		_ = self
+		"text/plain; charset=utf-8"
+	}
+
+	pub fun Render(self, doc: ReportDocument) -> RenderedReport ! ReportError {
+		try doc.Validate()
+		let totals = try doc.ComputeGrandTotals()
+		let pages = try doc.Paginate()
+		let totalPages = pages.Len()
+
+		var tbl = table.Table.New()
+		tbl.SetStyle(self.style)
+		tbl.SetHeaders(doc.headers)
+		var ri: I64 = 0
+		for ri < doc.rows.Len() {
+			tbl.AddRow(doc.rows[ri])
+			ri += 1
+		}
+		if totals.Len() > 0 {
+			let footer: List[String] = []
+			var ci: I64 = 0
+			for ci < doc.headers.Len() {
+				if ci == 0 {
+					footer.Push("TOTAL")
+				} else if ci - 1 < totals.Len() {
+					let a = totals[ci - 1]
+					footer.Push(a.op.Label() + " " + a.value)
+				} else {
+					footer.Push("")
+				}
+				ci += 1
+			}
+			tbl.SetFooter(footer)
+		}
+		let sb = StringBuilder.New()
+		sb.Append(doc.title)
+		if doc.watermark.Len() > 0 {
+			sb.Append(" [")
+			sb.Append(doc.watermark)
+			sb.Append("]")
+		}
+		sb.Append("\n")
+		sb.Append(tbl.Render())
+		sb.Append("\n")
+		sb.Append(FormatPageToken(doc.pageFooter.rightText, 1, totalPages))
+		sb.Append("\n")
+		.Ok(RenderedReport{
+			format: self.FormatName()
+			mimeType: self.MimeType()
+			bytes: sb.Build().Bytes().ToList()
+		})
+	}
+}

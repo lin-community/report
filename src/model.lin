@@ -1,0 +1,405 @@
+//! Declarative `ReportDocument` model, exact `decimal` aggregations, grouping,
+//! pagination (`Page N of M`), and `ReportRenderer` DIP trait.
+
+import chart
+import dataframe
+import decimal
+
+/// Error categories returned by `report`.
+pub enum ReportErrorKind {
+	InvalidDocument
+	Aggregation
+	Render
+	InvalidInput
+}
+
+/// Structured error returned by `report` builders and renderers.
+pub struct ReportError {
+	pub kind: ReportErrorKind
+	pub message: String
+}
+
+def ReportError {
+	/// Constructs a new `ReportError`.
+	pub fun New(kind: ReportErrorKind, message: String) -> ReportError {
+		ReportError{ kind: kind; message: message }
+	}
+
+	/// Formats this error with a stable `"report: <kind>: <message>"` prefix.
+	pub fun ToString(self) -> String {
+		let tag = match self.kind {
+			.InvalidDocument => "invalid_document"
+			.Aggregation => "aggregation"
+			.Render => "render"
+			.InvalidInput => "invalid_input"
+		}
+		"report: " + tag + ": " + self.message
+	}
+}
+
+/// Aggregation operators supported on numeric report columns.
+pub enum AggOp {
+	Sum
+	Avg
+	Min
+	Max
+	Count
+}
+
+def AggOp {
+	/// Returns the display label for this operator.
+	pub fun Label(self) -> String {
+		match self {
+			.Sum => "SUM"
+			.Avg => "AVG"
+			.Min => "MIN"
+			.Max => "MAX"
+			.Count => "COUNT"
+		}
+	}
+}
+
+/// Specification of one summary metric computed per group and across the grand total.
+pub struct AggColumn {
+	pub columnIndex: I64
+	pub label: String
+	pub op: AggOp
+}
+
+/// Computed aggregation value using exact `decimal.Decimal` arithmetic.
+pub struct AggResult {
+	pub columnIndex: I64
+	pub label: String
+	pub op: AggOp
+	pub value: String
+}
+
+/// Header or footer band metadata supporting dynamic `{page}` / `{pages}` substitution.
+pub struct BandSpec {
+	pub title: String = ""
+	pub subtitle: String = ""
+	pub iconName: String = ""
+	pub rightText: String = "Page {page} of {pages}"
+}
+
+/// One grouped section containing detail rows and precomputed group footer aggregates.
+pub struct ReportGroup {
+	pub key: String
+	pub rows: List[List[String]]
+	pub aggregates: List[AggResult]
+}
+
+/// Paginated slice of detail rows carrying exact `pageNumber` / `totalPages`.
+pub struct ReportPage {
+	pub pageNumber: I64
+	pub totalPages: I64
+	pub headerText: String
+	pub footerText: String
+	pub rows: List[List[String]]
+}
+
+/// Declarative BI report document combining tabular data, grouping, aggregations,
+/// watermark, optional embedded chart, barcode payload, and header/footer icons.
+pub struct ReportDocument {
+	pub title: String
+	pub author: String = "Lin Report Engine"
+	pub watermark: String = ""
+	pub iconName: String = "bar-chart"
+	pub barcodeText: String = ""
+	pub headers: List[String]
+	pub rows: List[List[String]]
+	pub groupByCol: I64 = -1
+	pub rowsPerPage: I64 = 25
+	pub pageHeader: BandSpec = BandSpec{
+		title: ""
+		subtitle: ""
+		iconName: ""
+		rightText: ""
+	}
+	pub pageFooter: BandSpec = BandSpec{
+		title: ""
+		subtitle: ""
+		iconName: ""
+		rightText: "Page {page} of {pages}"
+	}
+	pub aggSpecs: List[AggColumn] = []
+	pub chartSpec: ?chart.ChartSpec = .None
+}
+
+/// Binary output emitted by a `ReportRenderer`.
+pub struct RenderedReport {
+	pub format: String
+	pub mimeType: String
+	pub bytes: List[U8]
+}
+
+/// Dependency-inversion contract implemented by all 4 built-in report renderers.
+pub trait ReportRenderer {
+	fun FormatName(self) -> String
+	fun MimeType(self) -> String
+	fun Render(self, doc: ReportDocument) -> RenderedReport ! ReportError
+}
+
+/// Replaces `{page}` and `{pages}` placeholders inside header/footer text.
+pub fun FormatPageToken(template: String, pageNum: I64, totalPages: I64) -> String {
+	if template.Len() == 0 {
+		return ""
+	}
+	let pStr = pageNum.ToString()
+	let tStr = totalPages.ToString()
+	let sb = StringBuilder.New()
+	let bs = template.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		if i + 6 <= n && String.FromBytes(bs[i..i + 6]) == "{page}" {
+			sb.Append(pStr)
+			i += 6
+		} else if i + 7 <= n && String.FromBytes(bs[i..i + 7]) == "{pages}" {
+			sb.Append(tStr)
+			i += 7
+		} else {
+			sb.AppendByte(bs[i])
+			i += 1
+		}
+	}
+	sb.Build()
+}
+
+/// Computes exact `decimal.Decimal` aggregation over `rows` for `spec`.
+pub fun ComputeAggregation(rows: List[List[String]], spec: AggColumn) -> AggResult ! ReportError {
+	match spec.op {
+		.Count => {
+			return .Ok(AggResult{
+				columnIndex: spec.columnIndex
+				label: spec.label
+				op: .Count
+				value: rows.Len().ToString()
+			})
+		}
+		_ => {}
+	}
+	if rows.Len() == 0 {
+		return .Ok(AggResult{
+			columnIndex: spec.columnIndex
+			label: spec.label
+			op: spec.op
+			value: "0"
+		})
+	}
+	var sum = decimal.Decimal.Zero()
+	var minVal = decimal.Decimal.Zero()
+	var maxVal = decimal.Decimal.Zero()
+	var count: I64 = 0
+	var i: I64 = 0
+	for i < rows.Len() {
+		let row = rows[i]
+		if spec.columnIndex >= 0 && spec.columnIndex < row.Len() {
+			let raw = row[spec.columnIndex].Trim()
+			if raw.Len() > 0 {
+				let d = match decimal.Decimal.Parse(raw) {
+					.Ok(v) => v
+					.Err(e) => return .Err(ReportError.New(.Aggregation, "invalid decimal '" + raw + "': " + e.ToString()))
+				}
+				if count == 0 {
+					minVal = d
+					maxVal = d
+				} else {
+					if d.CompareI64(minVal) < 0 {
+						minVal = d
+					}
+					if d.CompareI64(maxVal) > 0 {
+						maxVal = d
+					}
+				}
+				sum = match sum.Add(d) {
+					.Ok(v) => v
+					.Err(e) => return .Err(ReportError.New(.Aggregation, e.ToString()))
+				}
+				count += 1
+			}
+		}
+		i += 1
+	}
+	if count == 0 {
+		return .Ok(AggResult{
+			columnIndex: spec.columnIndex
+			label: spec.label
+			op: spec.op
+			value: "0"
+		})
+	}
+	let outDec = match spec.op {
+		.Sum => sum
+		.Min => minVal
+		.Max => maxVal
+		.Avg => {
+			let denom = match decimal.Decimal.Parse(count.ToString()) {
+				.Ok(d) => d
+				.Err(e) => return .Err(ReportError.New(.Aggregation, e.ToString()))
+			}
+			let rawDiv = match sum.Div(denom) {
+				.Ok(v) => v
+				.Err(e) => return .Err(ReportError.New(.Aggregation, e.ToString()))
+			}
+			match rawDiv.Round(4) {
+				.Ok(v) => v
+				.Err(e) => return .Err(ReportError.New(.Aggregation, e.ToString()))
+			}
+		}
+		.Count => decimal.Decimal.Zero()
+	}
+	.Ok(AggResult{
+		columnIndex: spec.columnIndex
+		label: spec.label
+		op: spec.op
+		value: outDec.Normalize().ToString()
+	})
+}
+
+def ReportDocument {
+	/// Builds a `ReportDocument` directly from a `dataframe.DataFrame`.
+	pub fun FromDataFrame(title: String, df: dataframe.DataFrame) -> ReportDocument ! ReportError {
+		let headers = df.ColumnNames()
+		let nRows = df.NumRows()
+		let nCols = df.NumCols()
+		let cols: List[dataframe.Series] = []
+		var c: I64 = 0
+		for c < nCols {
+			let s = match df.ColumnAt(c) {
+				.Ok(col) => col
+				.Err(e) => return .Err(ReportError.New(.InvalidInput, e.ToString()))
+			}
+			cols.Push(s)
+			c += 1
+		}
+		let rows: List[List[String]] = List[List[String]].WithCapacity(nRows)
+		var r: I64 = 0
+		for r < nRows {
+			let row: List[String] = List[String].WithCapacity(nCols)
+			c = 0
+			for c < nCols {
+				row.Push(cols[c].FormatValue(r))
+				c += 1
+			}
+			rows.Push(row)
+			r += 1
+		}
+		.Ok(ReportDocument{ title: title; headers: headers; rows: rows })
+	}
+
+	/// Validates structural integrity of this report document before rendering.
+	pub fun Validate(self) -> Unit ! ReportError {
+		if self.title.Len() == 0 {
+			return .Err(ReportError.New(.InvalidDocument, "report title must not be empty"))
+		}
+		if self.headers.Len() == 0 {
+			return .Err(ReportError.New(.InvalidDocument, "report headers must not be empty"))
+		}
+		if self.rowsPerPage <= 0 {
+			return .Err(ReportError.New(.InvalidDocument, "rowsPerPage must be positive"))
+		}
+		if self.groupByCol >= self.headers.Len() {
+			return .Err(ReportError.New(.InvalidDocument, "groupByCol out of range"))
+		}
+		var i: I64 = 0
+		for i < self.aggSpecs.Len() {
+			let idx = self.aggSpecs[i].columnIndex
+			if idx < 0 || idx >= self.headers.Len() {
+				return .Err(ReportError.New(.InvalidDocument, "aggSpec columnIndex out of range"))
+			}
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	/// Computes grand-total aggregations over all rows.
+	pub fun ComputeGrandTotals(self) -> List[AggResult] ! ReportError {
+		let out: List[AggResult] = []
+		var i: I64 = 0
+		for i < self.aggSpecs.Len() {
+			out.Push(try ComputeAggregation(self.rows, self.aggSpecs[i]))
+			i += 1
+		}
+		.Ok(out)
+	}
+
+	/// Partitions rows into ordered `ReportGroup`s with group-footer aggregations.
+	/// When `groupByCol < 0`, emits a single `"All"` group.
+	pub fun BuildGroups(self) -> List[ReportGroup] ! ReportError {
+		if self.groupByCol < 0 {
+			let aggs = try self.ComputeGrandTotals()
+			return .Ok([ReportGroup{ key: "All"; rows: self.rows; aggregates: aggs }])
+		}
+		let order: List[String] = []
+		let buckets: Map[String, List[List[String]]] = [:]
+		var ri: I64 = 0
+		for ri < self.rows.Len() {
+			let row = self.rows[ri]
+			let key = if self.groupByCol < row.Len() {
+				row[self.groupByCol]
+			} else {
+				""
+			}
+			if !buckets.Has(key) {
+				order.Push(key)
+				buckets.Set(key, [])
+			}
+			let list = buckets.GetOr(key, [])
+			list.Push(row)
+			buckets.Set(key, list)
+			ri += 1
+		}
+		let groups: List[ReportGroup] = []
+		var gi: I64 = 0
+		for gi < order.Len() {
+			let key = order[gi]
+			let gRows = buckets.GetOr(key, [])
+			let gAggs: List[AggResult] = []
+			var ai: I64 = 0
+			for ai < self.aggSpecs.Len() {
+				gAggs.Push(try ComputeAggregation(gRows, self.aggSpecs[ai]))
+				ai += 1
+			}
+			groups.Push(ReportGroup{ key: key; rows: gRows; aggregates: gAggs })
+			gi += 1
+		}
+		.Ok(groups)
+	}
+
+	/// Splits detail rows into pages with resolved dynamic `Page N of M` header/footer strings.
+	pub fun Paginate(self) -> List[ReportPage] ! ReportError {
+		try self.Validate()
+		let per = self.rowsPerPage
+		let totalRows = self.rows.Len()
+		let totalPages = if totalRows == 0 {
+			1
+		} else {
+			(totalRows + per - 1) / per
+		}
+		let pages: List[ReportPage] = []
+		var p: I64 = 0
+		for p < totalPages {
+			let start = p * per
+			var end = start + per
+			if end > totalRows {
+				end = totalRows
+			}
+			let sliceRows: List[List[String]] = []
+			var ri = start
+			for ri < end {
+				sliceRows.Push(self.rows[ri])
+				ri += 1
+			}
+			pages.Push(ReportPage{
+				pageNumber: p + 1
+				totalPages: totalPages
+				headerText: FormatPageToken(self.pageHeader.title, p + 1, totalPages)
+				footerText: FormatPageToken(self.pageFooter.rightText, p + 1, totalPages)
+				rows: sliceRows
+			})
+			p += 1
+		}
+		.Ok(pages)
+	}
+}

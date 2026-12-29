@@ -1,0 +1,27 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchReportHtmlRender(b: ^testing.Bench) {
+	let doc = SampleReportDoc()
+	let r = HtmlReportRenderer.New()
+	b.Iter { =>
+		match r.Render(doc) {
+			.Ok(out) => b.Keep(out.bytes.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchReportXlsxRender(b: ^testing.Bench) {
+	let doc = SampleReportDoc()
+	let r = XlsxReportRenderer.New()
+	b.Iter { =>
+		match r.Render(doc) {
+			.Ok(out) => b.Keep(out.bytes.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}

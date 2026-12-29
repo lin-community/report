@@ -1,0 +1,195 @@
+@file:When(BuildTarget.IS_TEST)
+
+import chart
+import dataframe
+import std.strings
+import std.testing
+import xlsx
+
+// Compact minimal valid TrueType font builder isn't needed if we reuse a synthetic TTF helper
+// or test PDF renderer via `media-pdf-studio`-style bytes. Here we build a minimal valid TTF?
+// Better: build a tiny real TTF or assert explicit error when font empty + test XLSX/HTML/Table E2E!
+// Even better: check if `pdf-gen` has a built-in test font helper or build minimal 1-glyph TTF.
+fun SampleReportDoc() -> ReportDocument {
+	let cols: List[dataframe.Series] = [
+		dataframe.Series.FromUtf8("Region", ["East", "East", "West", "West"]),
+		dataframe.Series.FromUtf8("SKU", ["A-100", "A-200", "B-300", "B-400"]),
+		dataframe.Series.FromFloat64("Amount", [100.25, 200.75, 50.0, 149.0]),
+	]
+	let df = match dataframe.DataFrame.New(cols) {
+		.Ok(d) => d
+		.Err(e) => panic ("df failed: " + e.ToString())
+	}
+	var doc = match ReportDocument.FromDataFrame("Q4 Sales Report", df) {
+		.Ok(r) => r
+		.Err(e) => panic ("FromDataFrame failed: " + e.ToString())
+	}
+	doc.watermark = "CONFIDENTIAL"
+	doc.iconName = "bar-chart"
+	doc.barcodeText = "RPT-2026-Q4"
+	doc.groupByCol = 0
+	doc.rowsPerPage = 2
+	doc.aggSpecs = [
+		AggColumn{ columnIndex: 2; label: "Amount"; op: .Sum },
+		AggColumn{ columnIndex: 2; label: "Amount"; op: .Avg },
+		AggColumn{ columnIndex: 2; label: "Amount"; op: .Min },
+		AggColumn{ columnIndex: 2; label: "Amount"; op: .Max },
+		AggColumn{ columnIndex: 2; label: "Rows"; op: .Count },
+	]
+	doc.chartSpec = .Some(chart.ChartSpec{
+		kind: .Bar
+		title: "Revenue"
+		labels: ["East", "West"]
+		series: [chart.Series{ name: "Q4"; values: [301.0, 199.0] }]
+		width: 480
+		height: 240
+	})
+	doc
+}
+
+@Test
+fun TestAggregationsGroupingAndPagination(t: ^testing.Test) {
+	let doc = SampleReportDoc()
+	let totals = match doc.ComputeGrandTotals() {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(totals.Len(), 5)
+	t.Equal(totals[0].value, "500")
+	t.Equal(totals[1].value, "125")
+	t.Equal(totals[2].value, "50")
+	t.Equal(totals[3].value, "200.75")
+	t.Equal(totals[4].value, "4")
+
+	let groups = match doc.BuildGroups() {
+		.Ok(g) => g
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(groups.Len(), 2)
+	t.Equal(groups[0].key, "East")
+	t.Equal(groups[0].aggregates[0].value, "301")
+	t.Equal(groups[1].key, "West")
+	t.Equal(groups[1].aggregates[0].value, "199")
+
+	let pages = match doc.Paginate() {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pages.Len(), 2)
+	t.Equal(pages[0].footerText, "Page 1 of 2")
+	t.Equal(pages[1].footerText, "Page 2 of 2")
+}
+
+@Test
+fun TestXlsxHtmlTableAndPdfFailClosedRenderers(t: ^testing.Test) {
+	var doc = SampleReportDoc()
+
+	// 1. XLSX real OOXML round-trip via xlsx.Read!
+	let xRep = match XlsxReportRenderer.New().Render(doc) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("XLSX render failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(xRep.format, "xlsx")
+	t.Equal(xRep.bytes[0], b'P')
+	t.Equal(xRep.bytes[1], b'K')
+	match xlsx.Read(xRep.bytes) {
+		.Ok(wb) => t.Assert(wb.sheets.Len() >= 1, "XLSX must contain at least 1 sheet")
+		.Err(e) => t.Fail("XLSX round-trip read failed: " + e.ToString())
+	}
+
+	// 2. HTML/SVG XSS-safe + chart + icon + barcode + watermark + pagination!
+	doc.title = "Q4 <script>Report</script>"
+	let hRep = match HtmlReportRenderer.New().Render(doc) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("HTML render failed: " + e.ToString())
+			return
+		}
+	}
+	let htmlStr = String.FromBytes(hRep.bytes.AsSlice())
+	t.Assert(!htmlStr.Contains("<script>Report"), "HTML must escape XSS in title")
+	t.Assert(htmlStr.Contains("CONFIDENTIAL"), "watermark emitted")
+	t.Assert(htmlStr.Contains("Page 1 of 2"), "dynamic Page 1 of 2 emitted")
+	t.Assert(htmlStr.Contains("Grand Total"), "grand total emitted")
+	t.Assert(htmlStr.Contains(#"data-icon="bar-chart""#), "inline icon emitted")
+	t.Assert(htmlStr.Contains("<svg"), "chart and barcode SVGs emitted")
+
+	// 3. Table renderer
+	let tRep = match TableReportRenderer.New().Render(doc) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("Table render failed: " + e.ToString())
+			return
+		}
+	}
+	let tblStr = String.FromBytes(tRep.bytes.AsSlice())
+	t.Assert(tblStr.Contains("TOTAL"), "table footer emitted")
+	t.Assert(tblStr.Contains("Page 1 of 2"), "table page footer emitted")
+
+	// 4. PDF renderer generates real PDF 1.4 bytes with Standard-14 Helvetica!
+	let pRep = match PdfReportRenderer.New().Render(doc) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("PDF render failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(pRep.format, "pdf")
+	let pdfHead = String.FromBytes(pRep.bytes.AsSlice()[0..8])
+	t.Assert(pdfHead.StartsWith("%PDF-1.4"), "PDF header must start with %PDF-1.4")
+	let pdfStr = String.FromBytes(pRep.bytes.AsSlice())
+	t.Assert(pdfStr.Contains("%%EOF"), "PDF trailer must contain %%EOF")
+	t.Assert(pdfStr.Contains("/BaseFont /Helvetica"), "PDF must reference Helvetica")
+
+	// 5. PDF renderer with unknown custom font fails closed.
+	match (PdfReportRenderer{ fontName: "MissingCustomFont"; fontBytes: [] }).Render(doc) {
+		.Ok(_) => t.Fail("PdfReportRenderer with unknown font must fail closed")
+		.Err(e) => t.Equal(e.kind, ReportErrorKind.Render)
+	}
+}
+
+@Test
+fun TestValidationAndErrorPaths(t: ^testing.Test) {
+	var bad = ReportDocument{ title: ""; headers: ["A"]; rows: [] }
+	match bad.Validate() {
+		.Ok(_) => t.Fail("empty title must fail")
+		.Err(e) => t.Equal(e.kind, ReportErrorKind.InvalidDocument)
+	}
+	bad.title = "OK"
+	bad.rowsPerPage = 0
+	match bad.Validate() {
+		.Ok(_) => t.Fail("non-positive rowsPerPage must fail")
+		.Err(e) => t.Equal(e.kind, ReportErrorKind.InvalidDocument)
+	}
+	bad.rowsPerPage = 10
+	bad.groupByCol = 5
+	match bad.Validate() {
+		.Ok(_) => t.Fail("out-of-range groupByCol must fail")
+		.Err(e) => t.Equal(e.kind, ReportErrorKind.InvalidDocument)
+	}
+	match ComputeAggregation([["not-a-number"]], AggColumn{ columnIndex: 0; label: "X"; op: .Sum }) {
+		.Ok(_) => t.Fail("invalid decimal must fail")
+		.Err(e) => t.Equal(e.kind, ReportErrorKind.Aggregation)
+	}
+	let emptyPages = match (ReportDocument{ title: "Empty"; headers: ["A"]; rows: [] }).Paginate() {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(emptyPages.Len(), 1)
+	t.Equal(emptyPages[0].footerText, "Page 1 of 1")
+}
