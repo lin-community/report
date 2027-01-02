@@ -1,0 +1,468 @@
+//! Exact `decimal.Decimal` aggregations, group partitioning, `DataFrame` ingestion,
+//! document validation, and `Page N of M` pagination for `ReportDocument`.
+
+import dataframe
+import decimal
+
+struct ColAggStats {
+	colIdx: I64
+	sum: decimal.Decimal
+	minVal: decimal.Decimal
+	maxVal: decimal.Decimal
+	count: I64
+}
+
+fun ComputeColStats(rows: List[List[String]], colIdx: I64, trackMinMax: Bool) -> ColAggStats ! ReportError {
+	var sum = decimal.Decimal.Zero()
+	var minVal = decimal.Decimal.Zero()
+	var maxVal = decimal.Decimal.Zero()
+	var count: I64 = 0
+	var i: I64 = 0
+	for i < rows.Len() {
+		let row = rows[i]
+		if colIdx >= 0 && colIdx < row.Len() {
+			let raw = TrimAsciiString(row[colIdx])
+			if raw.Len() > 0 {
+				let d = match decimal.Decimal.Parse(raw) {
+					.Ok(v) => v
+					.Err(e) => return .Err(ReportError.New(.Aggregation, "invalid decimal '" + raw + "': " + e.ToString()))
+				}
+				if trackMinMax {
+					if count == 0 {
+						minVal = d
+						maxVal = d
+					} else {
+						if d.CompareI64(minVal) < 0 {
+							minVal = d
+						}
+						if d.CompareI64(maxVal) > 0 {
+							maxVal = d
+						}
+					}
+				}
+				sum = match sum.Add(d) {
+					.Ok(v) => v
+					.Err(e) => return .Err(ReportError.New(.Aggregation, e.ToString()))
+				}
+				count += 1
+			}
+		}
+		i += 1
+	}
+	.Ok(ColAggStats{
+		colIdx: colIdx
+		sum: sum
+		minVal: minVal
+		maxVal: maxVal
+		count: count
+	})
+}
+
+fun MergeColStats(a: ColAggStats, b: ColAggStats, trackMinMax: Bool) -> ColAggStats ! ReportError {
+	if b.count == 0 {
+		return .Ok(a)
+	}
+	if a.count == 0 {
+		return .Ok(b)
+	}
+	let sum = match a.sum.Add(b.sum) {
+		.Ok(v) => v
+		.Err(e) => return .Err(ReportError.New(.Aggregation, e.ToString()))
+	}
+	let minVal = if trackMinMax && b.minVal.CompareI64(a.minVal) < 0 {
+		b.minVal
+	} else {
+		a.minVal
+	}
+	let maxVal = if trackMinMax && b.maxVal.CompareI64(a.maxVal) > 0 {
+		b.maxVal
+	} else {
+		a.maxVal
+	}
+	.Ok(ColAggStats{
+		colIdx: a.colIdx
+		sum: sum
+		minVal: minVal
+		maxVal: maxVal
+		count: a.count + b.count
+	})
+}
+
+fun FinalizeAggFromStats(spec: AggColumn, rowCount: I64, stats: ColAggStats) -> AggResult ! ReportError {
+	match spec.op {
+		.Count => {
+			return .Ok(AggResult{
+				columnIndex: spec.columnIndex
+				label: spec.label
+				op: .Count
+				value: rowCount.ToString()
+			})
+		}
+		_ => {}
+	}
+	if stats.count == 0 {
+		return .Ok(AggResult{
+			columnIndex: spec.columnIndex
+			label: spec.label
+			op: spec.op
+			value: "0"
+		})
+	}
+	let outDec = match spec.op {
+		.Sum => stats.sum
+		.Min => stats.minVal
+		.Max => stats.maxVal
+		.Avg => {
+			let denom = decimal.Decimal.FromI64(stats.count)
+			let rawDiv = match stats.sum.Div(denom) {
+				.Ok(v) => v
+				.Err(e) => return .Err(ReportError.New(.Aggregation, e.ToString()))
+			}
+			match rawDiv.Round(4) {
+				.Ok(v) => v
+				.Err(e) => return .Err(ReportError.New(.Aggregation, e.ToString()))
+			}
+		}
+		.Count => decimal.Decimal.Zero()
+	}
+	.Ok(AggResult{
+		columnIndex: spec.columnIndex
+		label: spec.label
+		op: spec.op
+		value: outDec.Normalize().ToString()
+	})
+}
+
+struct NumericAggColSpec {
+	colIdx: I64
+	needMinMax: Bool
+}
+
+fun CollectNumericAggCols(specs: List[AggColumn]) -> List[NumericAggColSpec] {
+	let cols = List[NumericAggColSpec].WithCapacity(specs.Len())
+	var i: I64 = 0
+	for i < specs.Len() {
+		let spec = specs[i]
+		let isCount = match spec.op {
+			.Count => true
+			_ => false
+		}
+		if !isCount {
+			let needMM = match spec.op {
+				.Min => true
+				.Max => true
+				_ => false
+			}
+			var foundIdx: I64 = -1
+			var j: I64 = 0
+			for j < cols.Len() {
+				if cols[j].colIdx == spec.columnIndex {
+					foundIdx = j
+					break
+				}
+				j += 1
+			}
+			if foundIdx >= 0 {
+				if needMM && !cols[foundIdx].needMinMax {
+					cols[foundIdx] = NumericAggColSpec{ colIdx: spec.columnIndex; needMinMax: true }
+				}
+			} else {
+				cols.Push(NumericAggColSpec{ colIdx: spec.columnIndex; needMinMax: needMM })
+			}
+		}
+		i += 1
+	}
+	cols
+}
+
+fun MaterializeAggs(
+	specs: List[AggColumn],
+	rowCount: I64,
+	statsList: List[ColAggStats],
+) -> List[AggResult] ! ReportError {
+	let out = List[AggResult].WithCapacity(specs.Len())
+	let emptyStats = ColAggStats{
+		colIdx: -1
+		sum: decimal.Decimal.Zero()
+		minVal: decimal.Decimal.Zero()
+		maxVal: decimal.Decimal.Zero()
+		count: 0
+	}
+	var i: I64 = 0
+	for i < specs.Len() {
+		let spec = specs[i]
+		var found = emptyStats
+		var j: I64 = 0
+		for j < statsList.Len() {
+			if statsList[j].colIdx == spec.columnIndex {
+				found = statsList[j]
+				break
+			}
+			j += 1
+		}
+		out.Push(try FinalizeAggFromStats(spec, rowCount, found))
+		i += 1
+	}
+	.Ok(out)
+}
+
+fun ComputeAggsForRows(rows: List[List[String]], specs: List[AggColumn]) -> List[AggResult] ! ReportError {
+	if specs.Len() == 0 {
+		return .Ok([])
+	}
+	let numCols = CollectNumericAggCols(specs)
+	let statsList = List[ColAggStats].WithCapacity(numCols.Len())
+	var ci: I64 = 0
+	for ci < numCols.Len() {
+		statsList.Push(try ComputeColStats(rows, numCols[ci].colIdx, numCols[ci].needMinMax))
+		ci += 1
+	}
+	MaterializeAggs(specs, rows.Len(), statsList)
+}
+
+/// Computes exact `decimal.Decimal` aggregation over `rows` for `spec`.
+pub fun ComputeAggregation(rows: List[List[String]], spec: AggColumn) -> AggResult ! ReportError {
+	match spec.op {
+		.Count => {
+			return .Ok(AggResult{
+				columnIndex: spec.columnIndex
+				label: spec.label
+				op: .Count
+				value: rows.Len().ToString()
+			})
+		}
+		_ => {}
+	}
+	if rows.Len() == 0 {
+		return .Ok(AggResult{
+			columnIndex: spec.columnIndex
+			label: spec.label
+			op: spec.op
+			value: "0"
+		})
+	}
+	let needMM = match spec.op {
+		.Min => true
+		.Max => true
+		_ => false
+	}
+	let stats = try ComputeColStats(rows, spec.columnIndex, needMM)
+	FinalizeAggFromStats(spec, rows.Len(), stats)
+}
+
+struct GroupsAndTotals {
+	groups: List[ReportGroup]
+	totals: List[AggResult]
+}
+
+struct PartitionedRows {
+	keys: List[String]
+	buckets: List[List[List[String]]]
+}
+
+fun PartitionRowsByColumn(rows: List[List[String]], groupCol: I64) -> PartitionedRows {
+	let keys = List[String].WithCapacity(8)
+	let buckets = List[List[List[String]]].WithCapacity(8)
+	var useMap = false
+	let keyToIdx: Map[String, I64] = [:]
+	var ri: I64 = 0
+	for ri < rows.Len() {
+		let row = rows[ri]
+		let key = if groupCol < row.Len() {
+			row[groupCol]
+		} else {
+			""
+		}
+		var foundIdx: I64 = -1
+		if useMap {
+			if let .Some(gi) = keyToIdx.Get(key) {
+				foundIdx = gi
+			}
+		} else {
+			var oi: I64 = 0
+			for oi < keys.Len() {
+				if keys[oi] == key {
+					foundIdx = oi
+					break
+				}
+				oi += 1
+			}
+		}
+		if foundIdx >= 0 {
+			buckets[foundIdx].Push(row)
+		} else {
+			let gi = keys.Len()
+			keys.Push(key)
+			let b = List[List[String]].WithCapacity(8)
+			b.Push(row)
+			buckets.Push(b)
+			if useMap {
+				keyToIdx.Set(key, gi)
+			} else if keys.Len() > 16 {
+				var oi: I64 = 0
+				for oi < keys.Len() {
+					keyToIdx.Set(keys[oi], oi)
+					oi += 1
+				}
+				useMap = true
+			}
+		}
+		ri += 1
+	}
+	PartitionedRows{ keys: keys; buckets: buckets }
+}
+
+def ReportDocument {
+	/// Builds a `ReportDocument` directly from a `dataframe.DataFrame`.
+	pub fun FromDataFrame(title: String, df: dataframe.DataFrame) -> ReportDocument ! ReportError {
+		let headers = df.ColumnNames()
+		let nRows = df.NumRows()
+		let nCols = df.NumCols()
+		let cols = List[dataframe.Series].WithCapacity(nCols)
+		var c: I64 = 0
+		for c < nCols {
+			let s = match df.ColumnAt(c) {
+				.Ok(col) => col
+				.Err(e) => return .Err(ReportError.New(.InvalidInput, e.ToString()))
+			}
+			cols.Push(s)
+			c += 1
+		}
+		let rows: List[List[String]] = List[List[String]].WithCapacity(nRows)
+		var r: I64 = 0
+		for r < nRows {
+			let row: List[String] = List[String].WithCapacity(nCols)
+			c = 0
+			for c < nCols {
+				row.Push(cols[c].FormatValue(r))
+				c += 1
+			}
+			rows.Push(row)
+			r += 1
+		}
+		.Ok(ReportDocument{ title: title; headers: headers; rows: rows })
+	}
+
+	/// Validates structural integrity of this report document before rendering.
+	pub fun Validate(self) -> Unit ! ReportError {
+		if self.title.Len() == 0 {
+			return .Err(ReportError.New(.InvalidDocument, "report title must not be empty"))
+		}
+		if self.headers.Len() == 0 {
+			return .Err(ReportError.New(.InvalidDocument, "report headers must not be empty"))
+		}
+		if self.rowsPerPage <= 0 {
+			return .Err(ReportError.New(.InvalidDocument, "rowsPerPage must be positive"))
+		}
+		if self.groupByCol < -1 || self.groupByCol >= self.headers.Len() {
+			return .Err(ReportError.New(.InvalidDocument, "groupByCol out of range"))
+		}
+		var i: I64 = 0
+		for i < self.aggSpecs.Len() {
+			let idx = self.aggSpecs[i].columnIndex
+			if idx < 0 || idx >= self.headers.Len() {
+				return .Err(ReportError.New(.InvalidDocument, "aggSpec columnIndex out of range"))
+			}
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	/// Computes grand-total aggregations over all rows.
+	pub fun ComputeGrandTotals(self) -> List[AggResult] ! ReportError {
+		ComputeAggsForRows(self.rows, self.aggSpecs)
+	}
+
+	@Inline
+	@NoGC
+	fun TotalPageCount(self) -> I64 {
+		let totalRows = self.rows.Len()
+		if totalRows == 0 {
+			1
+		} else {
+			(totalRows + self.rowsPerPage - 1) / self.rowsPerPage
+		}
+	}
+
+	fun BuildGroupsAndTotals(self) -> GroupsAndTotals ! ReportError {
+		if self.groupByCol < 0 {
+			let aggs = try ComputeAggsForRows(self.rows, self.aggSpecs)
+			return .Ok(GroupsAndTotals{
+				groups: [ReportGroup{ key: "All"; rows: self.rows; aggregates: aggs }]
+				totals: aggs
+			})
+		}
+		let part = PartitionRowsByColumn(self.rows, self.groupByCol)
+		let numCols = CollectNumericAggCols(self.aggSpecs)
+		let totalStats = List[ColAggStats].WithCapacity(numCols.Len())
+		var ci: I64 = 0
+		for ci < numCols.Len() {
+			totalStats.Push(ColAggStats{
+				colIdx: numCols[ci].colIdx
+				sum: decimal.Decimal.Zero()
+				minVal: decimal.Decimal.Zero()
+				maxVal: decimal.Decimal.Zero()
+				count: 0
+			})
+			ci += 1
+		}
+		let groups = List[ReportGroup].WithCapacity(part.keys.Len())
+		var gi: I64 = 0
+		for gi < part.keys.Len() {
+			let gRows = part.buckets[gi]
+			let gStats = List[ColAggStats].WithCapacity(numCols.Len())
+			ci = 0
+			for ci < numCols.Len() {
+				let nc = numCols[ci]
+				let st = try ComputeColStats(gRows, nc.colIdx, nc.needMinMax)
+				gStats.Push(st)
+				totalStats[ci] = try MergeColStats(totalStats[ci], st, nc.needMinMax)
+				ci += 1
+			}
+			let gAggs = try MaterializeAggs(self.aggSpecs, gRows.Len(), gStats)
+			groups.Push(ReportGroup{ key: part.keys[gi]; rows: gRows; aggregates: gAggs })
+			gi += 1
+		}
+		let totals = try MaterializeAggs(self.aggSpecs, self.rows.Len(), totalStats)
+		.Ok(GroupsAndTotals{ groups: groups; totals: totals })
+	}
+
+	/// Partitions rows into ordered `ReportGroup`s with group-footer aggregations.
+	/// When `groupByCol < 0`, emits a single `"All"` group.
+	pub fun BuildGroups(self) -> List[ReportGroup] ! ReportError {
+		let gt = try self.BuildGroupsAndTotals()
+		.Ok(gt.groups)
+	}
+
+	/// Splits detail rows into pages with resolved dynamic `Page N of M` header/footer strings.
+	pub fun Paginate(self) -> List[ReportPage] ! ReportError {
+		try self.Validate()
+		let per = self.rowsPerPage
+		let totalRows = self.rows.Len()
+		let totalPages = self.TotalPageCount()
+		let pages = List[ReportPage].WithCapacity(totalPages)
+		var p: I64 = 0
+		for p < totalPages {
+			let start = p * per
+			var end = start + per
+			if end > totalRows {
+				end = totalRows
+			}
+			let sliceRows = List[List[String]].WithCapacity(end - start)
+			var ri = start
+			for ri < end {
+				sliceRows.Push(self.rows[ri])
+				ri += 1
+			}
+			pages.Push(ReportPage{
+				pageNumber: p + 1
+				totalPages: totalPages
+				headerText: FormatPageToken(self.pageHeader.title, p + 1, totalPages)
+				footerText: FormatPageToken(self.pageFooter.rightText, p + 1, totalPages)
+				rows: sliceRows
+			})
+			p += 1
+		}
+		.Ok(pages)
+	}
+}

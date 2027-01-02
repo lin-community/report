@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-纯 Lin 声明式 BI 报表引擎（`v0.1.2`，`Lin >= 0.22.0-rc.1`）：串联 `dataframe`、`decimal`、`chart`、`barcode`、`icons`、`xlsx`、`pdf-gen` 与 `table`。
+纯 Lin 声明式 BI 报表引擎（`v0.1.4`，`Lin >= 0.22.0`）：串联 `dataframe`、`decimal`、`chart`、`barcode`、`icons`、`xlsx`、`pdf-gen` 与 `table`。
 
 ## 核心特性
 
@@ -10,10 +10,11 @@
 - **精确 `decimal` 聚合**：基于 `lin-community/decimal` 提供分组小计与总计的 `Sum`、`Avg`、`Min`、`Max`、`Count`（`AggOp`）。
 - **直接接入 DataFrame**：可通过 `ReportDocument.FromDataFrame` 从 `dataframe.DataFrame` 构建报表。
 - **内置可视化元素**：支持嵌入 `chart.ChartSpec` 图表、Code128 条形码（`RenderBarcodeSvg`，基于 `lin-community/barcode`）与矢量图标（`lin-community/icons`）。
-- **4 大真实 `ReportRenderer` 渲染器**：
+- **5 大真实 `ReportRenderer` 渲染器**：
   - `XlsxReportRenderer`：基于 `xlsx.StreamWriter` 生成真实 `.xlsx` 工作簿。
   - `PdfReportRenderer`：基于 `pdf-gen` 生成多页 PDF（默认使用 Standard-14 `Helvetica`，可通过 `NewWithFont` 嵌入自定义/CJK TrueType 字体）。
   - `HtmlReportRenderer`：生成 XSS 转义后的 HTML，内联 SVG 图表、图标、条形码与水印。
+  - `MarkdownReportRenderer`：生成确定性 GFM Markdown，支持章节、管道符转义表格与分组小计。
   - `TableReportRenderer`：基于 `lin-community/table` 生成对齐终端表格。
 
 ## 安装
@@ -22,7 +23,7 @@
 
 ```toml
 [dependencies]
-"lin-community/report" = ">=0.1.0"
+"lin-community/report" = ">=0.1.4"
 ```
 
 ## 快速上手
@@ -52,12 +53,12 @@ let textTable = try report.TableReportRenderer.New().Render(doc)
 
 ## 基准测试
 
-在 `Lin 0.22.0-rc.1`（`aarch64-macos`，`lin bench --opt speed --samples 5 --time 200ms`）上实测：
+在 `Lin 0.22.0`（`aarch64-macos`，`lin bench --opt speed --time 100ms --samples 5 .`）上实测：
 
-| 基准项 | `0.1.1` 基线 | `0.1.2` 优化后 | 加速比 | 内存 / 分配次数（`0.1.1` -> `0.1.2`） |
-| --- | --- | --- | --- | --- |
-| `BenchReportHtmlRender` | `223.6 us` | `95.6 us` | **2.34×** | `92.9 KB / 1,060a` -> `39.0 KB / 155a` |
-| `BenchReportXlsxRender` | `535.9 us` | `362.7 us` | **1.48×** | `346.9 KB / 920a` -> `272.5 KB / 461a` |
+| 基准项 | `0.1.4` 中位数 | 内存 / 分配次数 |
+| --- | --- | --- |
+| `BenchReportHtmlRender` | **`89.9 us`** | `38.3 KB / 143 allocs` |
+| `BenchReportXlsxRender` | **`367.6 us`** | `271.7 KB / 443 allocs` |
 
 ## 跨目标支持与说明
 

@@ -1,0 +1,166 @@
+//! Multi-page PDF report renderer powered by `pdf-gen` (`pdf_gen.PdfDoc`).
+
+import pdf_gen
+
+/// Real multi-page PDF report renderer powered by `pdf-gen`.
+/// Defaults to Standard-14 `Helvetica`; use `NewWithFont` to embed custom TrueType/CJK fonts.
+pub struct PdfReportRenderer {
+	pub fontName: String = "Helvetica"
+	pub fontBytes: List[U8] = []
+}
+
+def PdfReportRenderer {
+	/// Constructs a `PdfReportRenderer` using Standard-14 `Helvetica`.
+	pub fun New() -> PdfReportRenderer {
+		PdfReportRenderer{}
+	}
+
+	/// Constructs a `PdfReportRenderer` using a supplied TrueType font.
+	pub fun NewWithFont(fontName: String, fontBytes: List[U8]) -> PdfReportRenderer {
+		PdfReportRenderer{ fontName: fontName; fontBytes: fontBytes }
+	}
+}
+
+fun MakeBannerRow(colCount: I64, lead: String, detail: String) -> List[String] {
+	let r = List[String].WithCapacity(colCount)
+	var ci: I64 = 0
+	for ci < colCount {
+		if ci == 0 {
+			r.Push(lead)
+		} else if ci == 1 && detail.Len() > 0 {
+			r.Push(detail)
+		} else {
+			r.Push("")
+		}
+		ci += 1
+	}
+	r
+}
+
+fun MakePdfSummaryRow(colCount: I64, lead: String, aggs: List[AggResult]) -> List[String] {
+	let row = List[String].WithCapacity(colCount)
+	var ci: I64 = 0
+	for ci < colCount {
+		if ci == 0 {
+			row.Push(lead)
+		} else if ci - 1 < aggs.Len() {
+			let a = aggs[ci - 1]
+			row.Push(a.op.Label() + " " + a.value)
+		} else {
+			row.Push("")
+		}
+		ci += 1
+	}
+	row
+}
+
+def PdfReportRenderer: ReportRenderer {
+	pub fun FormatName(self) -> String {
+		_ = self
+		"pdf"
+	}
+
+	pub fun MimeType(self) -> String {
+		_ = self
+		"application/pdf"
+	}
+
+	pub fun Render(self, doc: ReportDocument) -> RenderedReport ! ReportError {
+		try doc.Validate()
+		let gt = try doc.BuildGroupsAndTotals()
+		let groups = gt.groups
+		let totals = gt.totals
+		var pdfDoc = match pdf_gen.PdfDoc.New(pdf_gen.PdfLimits.Default()) {
+			.Ok(d) => d
+			.Err(e) => return .Err(ReportError.New(.Render, "PdfDoc.New: " + e.ToString()))
+		}
+		pdfDoc.SetTitle(doc.title)
+		pdfDoc.SetAuthor(doc.author)
+		pdfDoc.SetCompression(true)
+		let useFontName = if self.fontName.Len() > 0 {
+			self.fontName
+		} else {
+			"Helvetica"
+		}
+		if self.fontBytes.Len() > 0 {
+			match pdfDoc.AddFont(useFontName, self.fontBytes) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(ReportError.New(.Render, "AddFont: " + e.ToString()))
+			}
+		}
+		match pdfDoc.UseFont(useFontName) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(ReportError.New(.Render, "UseFont: " + e.ToString()))
+		}
+		let colCount = doc.headers.Len()
+		let availW = 523.0
+		let colW = availW / colCount as F64
+		let widths = List[F64].WithCapacity(colCount)
+		var ci: I64 = 0
+		for ci < colCount {
+			widths.Push(colW)
+			ci += 1
+		}
+		let allRows = List[List[String]].WithCapacity(doc.rows.Len() + groups.Len() * 2 + doc.sections.Len() + 2)
+		var si: I64 = 0
+		for si < doc.sections.Len() {
+			let sec = doc.sections[si]
+			if sec.heading.Len() > 0 {
+				allRows.Push(MakeBannerRow(colCount, sec.heading, sec.body))
+			}
+			si += 1
+		}
+		var gi: I64 = 0
+		for gi < groups.Len() {
+			let g = groups[gi]
+			if doc.groupByCol >= 0 {
+				allRows.Push(MakeBannerRow(colCount, "Group: " + g.key, ""))
+			}
+			var ri: I64 = 0
+			for ri < g.rows.Len() {
+				allRows.Push(g.rows[ri])
+				ri += 1
+			}
+			if doc.groupByCol >= 0 && g.aggregates.Len() > 0 {
+				allRows.Push(MakePdfSummaryRow(colCount, "Subtotal (" + g.key + ")", g.aggregates))
+			}
+			gi += 1
+		}
+		if totals.Len() > 0 {
+			allRows.Push(MakePdfSummaryRow(colCount, "TOTAL", totals))
+		}
+		let footerText = if doc.watermark.Len() > 0 {
+			let footerSb = StringBuilder.WithCapacity(doc.watermark.Len() + doc.author.Len() + 4)
+			footerSb.AppendByte(b'[')
+			footerSb.Append(doc.watermark)
+			footerSb.Append("] ")
+			footerSb.Append(doc.author)
+			footerSb.Build()
+		} else {
+			doc.author
+		}
+		let spec = pdf_gen.TableSpec{
+			headers: doc.headers
+			rows: allRows
+			colWidths: widths
+			fontName: useFontName
+			fontSize: 9.5
+			headerFontSize: 10.0
+			marginPt: 36.0
+			rowPaddingPt: 5.0
+			lineHeightFactor: 1.45
+			headerText: doc.title
+			footerText: footerText
+			showPageNumbers: true
+		}
+		match pdfDoc.AddTable(pdf_gen.PageSize.A4(), spec) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(ReportError.New(.Render, "AddTable: " + e.ToString()))
+		}
+		let bytes = match pdfDoc.Render() {
+			.Ok(b) => b
+			.Err(e) => return .Err(ReportError.New(.Render, "PdfDoc.Render: " + e.ToString()))
+		}
+		.Ok(RenderedReport{ format: self.FormatName(); mimeType: self.MimeType(); bytes: bytes })
+	}
+}

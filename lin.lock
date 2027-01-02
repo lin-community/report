@@ -14,18 +14,18 @@ registry = "https://linlang-dev.github.io/packages"
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
 requested = "version:>=0.3.1"
-rev = "bf436ccde73006ebed00090c78f492d3356d4c3d"
+rev = "7e4cebec936793ce7bd23e50f97a315efac9f86a"
 pkg = "lin-community/bytes"
-version = "0.3.9"
+version = "0.3.10"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "chart"
 git = "https://github.com/lin-community/chart.git"
 requested = "version:>=0.2.1"
-rev = "f1c4dc5957ecce166125e6ffe199dba61243a595"
+rev = "f90374f846c6bbafb1fff4ef5e58d2ec7a03549a"
 pkg = "lin-community/chart"
-version = "0.2.3"
+version = "0.2.4"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["draw2d", "font", "image"]
 
@@ -33,9 +33,9 @@ deps = ["draw2d", "font", "image"]
 name = "dataframe"
 git = "https://github.com/lin-community/dataframe.git"
 requested = "version:>=0.2.6"
-rev = "1ea1398fec7fa4599729857a1063ad60faefceab"
+rev = "b9e950e37d051d58cdae5d91437104e313dc1cc2"
 pkg = "lin-community/dataframe"
-version = "0.3.1"
+version = "0.3.2"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["gzip", "lz4", "zstd_pure"]
 
@@ -43,9 +43,9 @@ deps = ["gzip", "lz4", "zstd_pure"]
 name = "decimal"
 git = "https://github.com/lin-community/decimal.git"
 requested = "version:>=0.2.1"
-rev = "45974bea24a669d1ef715267de9811004c70866e"
+rev = "b7f3733f01976a1099b261b88fd48e2376224cf3"
 pkg = "lin-community/decimal"
-version = "0.2.4"
+version = "0.2.5"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -70,9 +70,9 @@ registry = "https://linlang-dev.github.io/packages"
 name = "gzip"
 git = "https://github.com/lin-community/gzip.git"
 requested = "version:>=0.3.3"
-rev = "85c16619b4c641a76575358cae6939a332ab5ed6"
+rev = "02747adc1e38628153c3a41d5cdaecdfc1e816c0"
 pkg = "lin-community/gzip"
-version = "0.3.5"
+version = "0.3.6"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes"]
 
@@ -80,9 +80,9 @@ deps = ["bytes"]
 name = "icons"
 git = "https://github.com/lin-community/icons.git"
 requested = "version:>=0.1.0"
-rev = "54737a87c5654f074dad9e6bb0f77ef66e4a83fe"
+rev = "307519a072a1bcf2e8075fa702fe5d017330fb8c"
 pkg = "lin-community/icons"
-version = "0.1.3"
+version = "0.1.4"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["draw2d"]
 
@@ -90,9 +90,9 @@ deps = ["draw2d"]
 name = "image"
 git = "https://github.com/lin-community/image.git"
 requested = "version:>=0.2.4"
-rev = "b9a0e107a0f26284277aeea2faf292b005f9a000"
+rev = "d9098444cfe4340037cf04512b5b10f7f3faacc9"
 pkg = "lin-community/image"
-version = "0.2.7"
+version = "0.2.8"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["gzip"]
 
@@ -100,18 +100,18 @@ deps = ["gzip"]
 name = "lz4"
 git = "https://github.com/lin-community/lz4.git"
 requested = "version:>=0.1.1"
-rev = "9348d9994a6ecba40cf602eb22ad81496f614d05"
+rev = "8bed1e0448a4aec941cbe5821669879955ff2c88"
 pkg = "lin-community/lz4"
-version = "0.1.6"
+version = "0.1.7"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "pdf_gen"
 git = "https://github.com/lin-community/pdf-gen.git"
 requested = "version:>=0.1.3"
-rev = "7bc93b5d811dacc421fb7264c323391a8239c6f2"
+rev = "d02eb00afc985cf3d1cb15bf78089b34f62d52d7"
 pkg = "lin-community/pdf-gen"
-version = "0.1.5"
+version = "0.1.6"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["font", "gzip"]
 
@@ -128,9 +128,9 @@ registry = "https://linlang-dev.github.io/packages"
 name = "xlsx"
 git = "https://github.com/lin-community/xlsx.git"
 requested = "version:>=0.1.3"
-rev = "41eb1cf3660ecab07b6521601facaafe4a59a88a"
+rev = "762b7c87901c249e1231063362404da702083b03"
 pkg = "lin-community/xlsx"
-version = "0.1.6"
+version = "0.1.7"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["gzip", "xml"]
 
@@ -147,7 +147,7 @@ registry = "https://linlang-dev.github.io/packages"
 name = "zstd_pure"
 git = "https://github.com/lin-community/zstd-pure.git"
 requested = "version:>=0.2.6"
-rev = "3b2229bae21bde83ee8d8c534c8ded864997bb4e"
+rev = "a8114ac04afb01e564f43608e2f53261c7eb05f8"
 pkg = "lin-community/zstd-pure"
-version = "0.2.8"
+version = "0.2.9"
 registry = "https://linlang-dev.github.io/packages"

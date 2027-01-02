@@ -1,6 +1,6 @@
 [package]
 name = "report"
-version = "0.1.3"
+version = "0.1.4"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin declarative BI report engine uniting dataframe, decimal, chart, barcode, icons, xlsx, pdf-gen, and table with PageHeader/GroupHeader/Detail/GroupFooter/PageFooter bands, watermarks, dynamic Page N of M pagination, exact aggregations, and 4 real renderers (XLSX, PDF, HTML/SVG, Table)."

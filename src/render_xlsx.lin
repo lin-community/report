@@ -1,0 +1,249 @@
+//! OOXML `.xlsx` report renderer powered by `xlsx.StreamWriter`.
+
+import decimal
+import std.strings
+import xlsx
+
+/// Real OOXML `.xlsx` report renderer powered by `xlsx.StreamWriter`.
+pub struct XlsxReportRenderer {
+	pub sheetName: String = "Report"
+}
+
+def XlsxReportRenderer {
+	/// Constructs an `XlsxReportRenderer`.
+	pub fun New() -> XlsxReportRenderer {
+		XlsxReportRenderer{}
+	}
+}
+
+fun WriteXlsxRow(var w: xlsx.StreamWriter, rowNum: I64, cells: List[xlsx.CellValue]) -> Unit ! ReportError {
+	match w.WriteRow(rowNum, cells) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(ReportError.New(.Render, "xlsx WriteRow: " + e.ToString()))
+	}
+}
+
+@Inline
+@NoGC
+fun ClassifyNumericCell(raw: String) -> I64 {
+	// Returns 0 = definitely not a number, 1 = plain decimal literal (safe for F64.Parse),
+	// 2 = scientific notation or >18 digits (verify via Decimal.Parse).
+	let bs = raw.Bytes()
+	let n = bs.Len()
+	if n == 0 {
+		return 0
+	}
+	var lo: I64 = 0
+	for lo < n && (bs[lo] == b' ' || bs[lo] == b'\t' || bs[lo] == b'\n' || bs[lo] == b'\r') {
+		lo += 1
+	}
+	var hi = n
+	for hi > lo && (bs[hi - 1] == b' ' || bs[hi - 1] == b'\t' || bs[hi - 1] == b'\n' || bs[hi - 1] == b'\r') {
+		hi -= 1
+	}
+	if lo >= hi {
+		return 0
+	}
+	var i = lo
+	if bs[i] == b'-' || bs[i] == b'+' {
+		i += 1
+	}
+	if i >= hi {
+		return 0
+	}
+	var digits: I64 = 0
+	var sawDot = false
+	for i < hi {
+		let b = bs[i]
+		if b >= b'0' && b <= b'9' {
+			digits += 1
+		} else if b == b'.' && !sawDot {
+			sawDot = true
+		} else if (b == b'e' || b == b'E') && digits > 0 {
+			return 2
+		} else {
+			return 0
+		}
+		i += 1
+	}
+	if digits == 0 {
+		return 0
+	}
+	if digits > 18 || lo != 0 || hi != n {
+		return 2
+	}
+	1
+}
+
+@Inline
+fun CellFromRaw(raw: String) -> xlsx.CellValue {
+	let cls = ClassifyNumericCell(raw)
+	if cls == 0 {
+		return .Str(raw)
+	}
+	if cls == 1 {
+		return match F64.Parse(raw) {
+			.Some(f) => .Num(f)
+			.None => .Str(raw)
+		}
+	}
+	match decimal.Decimal.Parse(raw) {
+		.Ok(_) => match F64.Parse(raw) {
+			.Some(f) => .Num(f)
+			.None => .Str(raw)
+		}
+		.Err(_) => .Str(raw)
+	}
+}
+
+fun FormatXlsxAggCell(a: AggResult) -> String {
+	let lbl = a.op.Label()
+	let sb = StringBuilder.WithCapacity(lbl.Len() + a.label.Len() + a.value.Len() + 3)
+	sb.Append(lbl)
+	sb.AppendByte(b' ')
+	sb.Append(a.label)
+	sb.Append(": ")
+	sb.Append(a.value)
+	sb.Build()
+}
+
+fun WriteXlsxAggRow(
+	var w: xlsx.StreamWriter,
+	rowNum: I64,
+	lead: String,
+	aggs: List[AggResult],
+	scratch: List[xlsx.CellValue],
+) -> Unit ! ReportError {
+	scratch.Clear()
+	scratch.Push(.Str(lead))
+	var ai: I64 = 0
+	for ai < aggs.Len() {
+		scratch.Push(.Str(FormatXlsxAggCell(aggs[ai])))
+		ai += 1
+	}
+	WriteXlsxRow(var w, rowNum, scratch)
+}
+
+def XlsxReportRenderer: ReportRenderer {
+	pub fun FormatName(self) -> String {
+		_ = self
+		"xlsx"
+	}
+
+	pub fun MimeType(self) -> String {
+		_ = self
+		"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	}
+
+	pub fun Render(self, doc: ReportDocument) -> RenderedReport ! ReportError {
+		try doc.Validate()
+		let gt = try doc.BuildGroupsAndTotals()
+		let groups = gt.groups
+		let totals = gt.totals
+
+		var w = xlsx.StreamWriter.New()
+		let nCols = doc.headers.Len()
+		let cols = List[xlsx.ColWidthSpec].WithCapacity(nCols)
+		var ci: I64 = 0
+		for ci < nCols {
+			cols.Push(xlsx.ColWidthSpec{ minCol: ci + 1; maxCol: ci + 1; width: 18.0 })
+			ci += 1
+		}
+		let merges: List[xlsx.MergeRange] = if nCols > 1 {
+			[
+				xlsx.MergeRange{
+					startRow: 1
+					startCol: 1
+					endRow: 1
+					endCol: nCols
+				},
+			]
+		} else {
+			[]
+		}
+		match w.BeginSheet(self.sheetName, cols, merges) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(ReportError.New(.Render, "xlsx BeginSheet: " + e.ToString()))
+		}
+
+		let capCells = if 1 + doc.aggSpecs.Len() > nCols {
+			1 + doc.aggSpecs.Len()
+		} else {
+			nCols
+		}
+		let rowCells = List[xlsx.CellValue].WithCapacity(if capCells < 2 { 2 } else { capCells })
+
+		var rowNum: I64 = 1
+		rowCells.Push(.Str(doc.title))
+		try WriteXlsxRow(var w, rowNum, rowCells)
+		rowNum += 1
+		if doc.watermark.Len() > 0 {
+			rowCells.Clear()
+			rowCells.Push(.Str("Watermark: " + doc.watermark))
+			try WriteXlsxRow(var w, rowNum, rowCells)
+			rowNum += 1
+		}
+		var si: I64 = 0
+		for si < doc.sections.Len() {
+			let sec = doc.sections[si]
+			if sec.heading.Len() > 0 {
+				rowCells.Clear()
+				rowCells.Push(.Str(sec.heading))
+				rowCells.Push(.Str(sec.body))
+				try WriteXlsxRow(var w, rowNum, rowCells)
+				rowNum += 1
+			}
+			si += 1
+		}
+		rowCells.Clear()
+		ci = 0
+		for ci < nCols {
+			rowCells.Push(.Str(doc.headers[ci]))
+			ci += 1
+		}
+		try WriteXlsxRow(var w, rowNum, rowCells)
+		rowNum += 1
+
+		var gi: I64 = 0
+		for gi < groups.Len() {
+			let g = groups[gi]
+			if doc.groupByCol >= 0 {
+				rowCells.Clear()
+				rowCells.Push(.Str("Group: " + g.key))
+				try WriteXlsxRow(var w, rowNum, rowCells)
+				rowNum += 1
+			}
+			var ri: I64 = 0
+			for ri < g.rows.Len() {
+				let r = g.rows[ri]
+				rowCells.Clear()
+				ci = 0
+				for ci < r.Len() {
+					rowCells.Push(CellFromRaw(r[ci]))
+					ci += 1
+				}
+				try WriteXlsxRow(var w, rowNum, rowCells)
+				rowNum += 1
+				ri += 1
+			}
+			if doc.groupByCol >= 0 && g.aggregates.Len() > 0 {
+				try WriteXlsxAggRow(var w, rowNum, "Subtotal (" + g.key + ")", g.aggregates, rowCells)
+				rowNum += 1
+			}
+			gi += 1
+		}
+
+		if totals.Len() > 0 {
+			try WriteXlsxAggRow(var w, rowNum, "Grand Total", totals, rowCells)
+		}
+		match w.EndSheet() {
+			.Ok(_) => {}
+			.Err(e) => return .Err(ReportError.New(.Render, "xlsx EndSheet: " + e.ToString()))
+		}
+		let bytes = match w.Finish() {
+			.Ok(b) => b
+			.Err(e) => return .Err(ReportError.New(.Render, "xlsx Finish: " + e.ToString()))
+		}
+		.Ok(RenderedReport{ format: self.FormatName(); mimeType: self.MimeType(); bytes: bytes })
+	}
+}

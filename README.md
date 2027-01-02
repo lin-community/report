@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin declarative BI report engine (`v0.1.2`, `Lin >= 0.22.0-rc.1`) uniting `dataframe`, `decimal`, `chart`, `barcode`, `icons`, `xlsx`, `pdf-gen`, and `table`.
+Pure-Lin declarative BI report engine (`v0.1.4`, `Lin >= 0.22.0`) uniting `dataframe`, `decimal`, `chart`, `barcode`, `icons`, `xlsx`, `pdf-gen`, and `table`.
 
 ## Features
 
@@ -10,10 +10,11 @@ Pure-Lin declarative BI report engine (`v0.1.2`, `Lin >= 0.22.0-rc.1`) uniting `
 - **Exact `decimal` Aggregations**: Per-group and grand-total `Sum`, `Avg`, `Min`, `Max`, and `Count` (`AggOp`) backed by `lin-community/decimal`.
 - **DataFrame Ingestion**: Construct documents directly via `ReportDocument.FromDataFrame`.
 - **Embedded Visuals**: Supports `chart.ChartSpec`, Code128 barcodes (`RenderBarcodeSvg` via `lin-community/barcode`), and vector icons (`lin-community/icons`).
-- **4 Real `ReportRenderer` Implementations**:
+- **5 Real `ReportRenderer` Implementations**:
   - `XlsxReportRenderer`: Produces real `.xlsx` workbooks via `xlsx.StreamWriter`.
   - `PdfReportRenderer`: Produces multi-page PDFs via `pdf-gen` (defaults to Standard-14 `Helvetica`; use `NewWithFont` to embed custom/CJK TrueType fonts).
   - `HtmlReportRenderer`: Produces XSS-escaped HTML with inline SVG chart, icons, barcode, and watermark.
+  - `MarkdownReportRenderer`: Produces deterministic GFM Markdown with sections, pipe-escaped tables, and subtotals.
   - `TableReportRenderer`: Produces aligned terminal reports via `lin-community/table`.
 
 ## Installation
@@ -22,7 +23,7 @@ Add `report` to your `lin.toml` (requires `lin = ">=0.22.0"`):
 
 ```toml
 [dependencies]
-"lin-community/report" = ">=0.1.0"
+"lin-community/report" = ">=0.1.4"
 ```
 
 ## Quick Start
@@ -52,12 +53,12 @@ let textTable = try report.TableReportRenderer.New().Render(doc)
 
 ## Benchmarks
 
-Verified on `Lin 0.22.0-rc.1` (`aarch64-macos`, `lin bench --opt speed --samples 5 --time 200ms`):
+Verified on `Lin 0.22.0` (`aarch64-macos`, `lin bench --opt speed --time 100ms --samples 5 .`):
 
-| Benchmark | `0.1.1` Baseline | `0.1.2` Optimized | Speedup | Memory / Allocs (`0.1.1` -> `0.1.2`) |
-| --- | --- | --- | --- | --- |
-| `BenchReportHtmlRender` | `223.6 us` | `95.6 us` | **2.34×** | `92.9 KB / 1,060a` -> `39.0 KB / 155a` |
-| `BenchReportXlsxRender` | `535.9 us` | `362.7 us` | **1.48×** | `346.9 KB / 920a` -> `272.5 KB / 461a` |
+| Benchmark | `0.1.4` Median | Memory / Allocs |
+| --- | --- | --- |
+| `BenchReportHtmlRender` | **`89.9 us`** | `38.3 KB / 143 allocs` |
+| `BenchReportXlsxRender` | **`367.6 us`** | `271.7 KB / 443 allocs` |
 
 ## Cross-Target Support & Scope
 

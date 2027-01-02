@@ -1,0 +1,207 @@
+//! XSS-safe self-contained HTML/SVG report renderer with sections, charts, icons, barcodes, and watermarks.
+
+import chart
+import icons
+
+const HTML_STYLE_HEAD: String = "</title><style>body{font-family:system-ui,sans-serif;margin:24px;color:#0f172a;background:#f8fafc}.watermark{position:fixed;top:40%;left:20%;font-size:48px;color:rgba(15,23,42,.06);transform:rotate(-25deg);pointer-events:none}header,footer{display:flex;justify-content:space-between;align-items:center;border-bottom:2px solid #0ea5e9;padding:8px 0}.section{margin:14px 0;padding:12px 14px;background:#fff;border:1px solid #e2e8f0;border-radius:6px}.callout{margin-top:8px;padding:8px 12px;background:#e0f2fe;border-left:4px solid #0284c7;font-weight:600}table{width:100%;border-collapse:collapse;margin:16px 0;background:#fff}th,td{border:1px solid #cbd5e1;padding:6px 10px;text-align:left;font-size:13px}th{background:#e2e8f0}.group{background:#f1f5f9;font-weight:600}.total{background:#e0f2fe;font-weight:700}</style></head><body>"
+
+/// XSS-safe self-contained HTML report renderer embedding structured sections, `chart` SVG,
+/// `icons` SVG, Code128 barcode SVG, watermark overlay, group subtotals, and dynamic `Page N of M` bands.
+pub struct HtmlReportRenderer {}
+
+def HtmlReportRenderer {
+	/// Constructs an `HtmlReportRenderer`.
+	pub fun New() -> HtmlReportRenderer {
+		HtmlReportRenderer{}
+	}
+}
+
+fun AppendHtmlSections(sb: StringBuilder, sections: List[ReportSection]) {
+	var si: I64 = 0
+	for si < sections.Len() {
+		let sec = sections[si]
+		sb.Append(#"<section class="section">"#)
+		if sec.heading.Len() > 0 {
+			sb.Append("<h2>")
+			AppendHtmlEscaped(sb, sec.heading)
+			sb.Append("</h2>")
+		}
+		if sec.body.Len() > 0 {
+			sb.Append("<p>")
+			AppendHtmlEscaped(sb, sec.body)
+			sb.Append("</p>")
+		}
+		if sec.bullets.Len() > 0 {
+			sb.Append("<ul>")
+			var bi: I64 = 0
+			for bi < sec.bullets.Len() {
+				sb.Append("<li>")
+				AppendHtmlEscaped(sb, sec.bullets[bi])
+				sb.Append("</li>")
+				bi += 1
+			}
+			sb.Append("</ul>")
+		}
+		if sec.callout.Len() > 0 {
+			sb.Append(#"<div class="callout">"#)
+			AppendHtmlEscaped(sb, sec.callout)
+			sb.Append("</div>")
+		}
+		sb.Append("</section>")
+		si += 1
+	}
+}
+
+fun AppendHtmlAggCells(sb: StringBuilder, cssClass: String, nCols: I64, prefix: String, aggs: List[AggResult]) {
+	sb.Append(#"<tr class=""#)
+	sb.Append(cssClass)
+	sb.Append(#""><td colspan=""#)
+	AppendI64(sb, nCols)
+	sb.Append("\">")
+	sb.Append(prefix)
+	var ai: I64 = 0
+	for ai < aggs.Len() {
+		let a = aggs[ai]
+		if ai > 0 {
+			sb.Append(" | ")
+		}
+		sb.Append(a.op.Label())
+		sb.AppendByte(b' ')
+		AppendHtmlEscaped(sb, a.label)
+		sb.AppendByte(b'=')
+		AppendHtmlEscaped(sb, a.value)
+		ai += 1
+	}
+	sb.Append("</td></tr>")
+}
+
+fun AppendHtmlTableBody(sb: StringBuilder, doc: ReportDocument, groups: List[ReportGroup], totals: List[AggResult]) {
+	let nCols = doc.headers.Len()
+	sb.Append("<table><thead><tr>")
+	var ci: I64 = 0
+	for ci < nCols {
+		sb.Append("<th>")
+		AppendHtmlEscaped(sb, doc.headers[ci])
+		sb.Append("</th>")
+		ci += 1
+	}
+	sb.Append("</tr></thead><tbody>")
+	var gi: I64 = 0
+	for gi < groups.Len() {
+		let g = groups[gi]
+		if doc.groupByCol >= 0 {
+			sb.Append(#"<tr class="group"><td colspan=""#)
+			AppendI64(sb, nCols)
+			sb.Append("\">Group: ")
+			AppendHtmlEscaped(sb, g.key)
+			sb.Append("</td></tr>")
+		}
+		var ri: I64 = 0
+		for ri < g.rows.Len() {
+			let row = g.rows[ri]
+			sb.Append("<tr>")
+			ci = 0
+			for ci < nCols {
+				sb.Append("<td>")
+				if ci < row.Len() {
+					AppendHtmlEscaped(sb, row[ci])
+				}
+				sb.Append("</td>")
+				ci += 1
+			}
+			sb.Append("</tr>")
+			ri += 1
+		}
+		if doc.groupByCol >= 0 && g.aggregates.Len() > 0 {
+			AppendHtmlAggCells(sb, "group", nCols, "Subtotal: ", g.aggregates)
+		}
+		gi += 1
+	}
+	if totals.Len() > 0 {
+		AppendHtmlAggCells(sb, "total", nCols, "Grand Total: ", totals)
+	}
+	sb.Append("</tbody></table>")
+}
+
+def HtmlReportRenderer: ReportRenderer {
+	pub fun FormatName(self) -> String {
+		_ = self
+		"html"
+	}
+
+	pub fun MimeType(self) -> String {
+		_ = self
+		"text/html; charset=utf-8"
+	}
+
+	pub fun Render(self, doc: ReportDocument) -> RenderedReport ! ReportError {
+		try doc.Validate()
+		let gt = try doc.BuildGroupsAndTotals()
+		let groups = gt.groups
+		let totals = gt.totals
+		let totalPages = doc.TotalPageCount()
+		let nCols = doc.headers.Len()
+
+		let estCap = 1536 + doc.rows.Len() * (nCols * 24 + 16) + doc.sections.Len() * 192 +
+			(if doc.chartSpec.IsSome() { 2560 } else { 0 }) +
+			(if doc.barcodeText.Len() > 0 { 2048 } else { 0 })
+		let sb = StringBuilder.WithCapacity(estCap)
+		sb.Append(#"<!doctype html><html lang="en"><head><meta charset="utf-8"><title>"#)
+		AppendHtmlEscaped(sb, doc.title)
+		sb.Append(HTML_STYLE_HEAD)
+		if doc.watermark.Len() > 0 {
+			sb.Append(#"<div class="watermark">"#)
+			AppendHtmlEscaped(sb, doc.watermark)
+			sb.Append("</div>")
+		}
+		sb.Append(#"<header><div style="display:flex;align-items:center;gap:8px">"#)
+		if let .Some(iconSvg) = icons.RenderSvg(doc.iconName, 22, "#0ea5e9", 2.0) {
+			sb.Append(iconSvg)
+		}
+		sb.Append("<div><strong>")
+		AppendHtmlEscaped(sb, doc.title)
+		sb.Append("</strong>")
+		if doc.pageHeader.subtitle.Len() > 0 {
+			sb.Append(#"<div style="font-size:12px;color:#475569">"#)
+			AppendPageTokenHtml(sb, doc.pageHeader.subtitle, 1, totalPages)
+			sb.Append("</div>")
+		}
+		sb.Append("</div></div><span>")
+		AppendPageTokenHtml(sb, doc.pageFooter.rightText, 1, totalPages)
+		sb.Append("</span></header>")
+
+		if doc.sections.Len() > 0 {
+			AppendHtmlSections(sb, doc.sections)
+		}
+
+		if let .Some(cs) = doc.chartSpec {
+			match chart.RenderSvg(cs) {
+				.Ok(svgStr) => {
+					sb.Append(#"<section class="chart">"#)
+					sb.Append(svgStr)
+					sb.Append("</section>")
+				}
+				.Err(e) => return .Err(ReportError.New(.Render, "chart RenderSvg: " + e.ToString()))
+			}
+		}
+
+		AppendHtmlTableBody(sb, doc, groups, totals)
+
+		if doc.barcodeText.Len() > 0 {
+			sb.Append(#"<div class="barcode">"#)
+			try AppendBarcodeSvg(sb, doc.barcodeText, 40)
+			sb.Append("</div>")
+		}
+		sb.Append("<footer><span>")
+		AppendHtmlEscaped(sb, doc.author)
+		sb.Append("</span><span>")
+		AppendPageTokenHtml(sb, doc.pageFooter.rightText, totalPages, totalPages)
+		sb.Append("</span></footer></body></html>")
+
+		.Ok(RenderedReport{
+			format: self.FormatName()
+			mimeType: self.MimeType()
+			bytes: sb.Build().Bytes().ToList()
+		})
+	}
+}

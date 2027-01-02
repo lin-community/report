@@ -1,0 +1,249 @@
+//! Deterministic GFM Markdown (`MarkdownReportRenderer`) and aligned terminal (`TableReportRenderer`) renderers.
+
+import table
+
+// --- 4. Markdown Renderer ---
+
+/// Deterministic GFM Markdown report renderer supporting structured sections, pipe-escaped
+/// tables, group subtotals, grand totals, and pagination footers.
+pub struct MarkdownReportRenderer {}
+
+def MarkdownReportRenderer {
+	/// Constructs a `MarkdownReportRenderer`.
+	pub fun New() -> MarkdownReportRenderer {
+		MarkdownReportRenderer{}
+	}
+}
+
+fun AppendMarkdownSections(sb: StringBuilder, sections: List[ReportSection]) {
+	var si: I64 = 0
+	for si < sections.Len() {
+		let sec = sections[si]
+		if sec.heading.Len() > 0 {
+			sb.Append("## ")
+			sb.Append(sec.heading)
+			sb.Append("\n\n")
+		}
+		if sec.body.Len() > 0 {
+			sb.Append(sec.body)
+			sb.Append("\n\n")
+		}
+		var bi: I64 = 0
+		for bi < sec.bullets.Len() {
+			sb.Append("- ")
+			sb.Append(sec.bullets[bi])
+			sb.AppendByte(b'\n')
+			bi += 1
+		}
+		if sec.bullets.Len() > 0 {
+			sb.AppendByte(b'\n')
+		}
+		if sec.callout.Len() > 0 {
+			sb.Append("> ")
+			sb.Append(sec.callout)
+			sb.Append("\n\n")
+		}
+		si += 1
+	}
+}
+
+fun AppendMarkdownAggLine(sb: StringBuilder, aggs: List[AggResult]) {
+	var ai: I64 = 0
+	for ai < aggs.Len() {
+		let a = aggs[ai]
+		if ai > 0 {
+			sb.Append(" | ")
+		}
+		sb.Append(a.op.Label())
+		sb.AppendByte(b' ')
+		sb.Append(a.label)
+		sb.Append(" = ")
+		sb.Append(a.value)
+		ai += 1
+	}
+}
+
+def MarkdownReportRenderer: ReportRenderer {
+	pub fun FormatName(self) -> String {
+		_ = self
+		"markdown"
+	}
+
+	pub fun MimeType(self) -> String {
+		_ = self
+		"text/markdown; charset=utf-8"
+	}
+
+	pub fun Render(self, doc: ReportDocument) -> RenderedReport ! ReportError {
+		try doc.Validate()
+		let gt = try doc.BuildGroupsAndTotals()
+		let groups = gt.groups
+		let totals = gt.totals
+		let totalPages = doc.TotalPageCount()
+		let nCols = doc.headers.Len()
+
+		let sb = StringBuilder.WithCapacity(512 + doc.rows.Len() * (nCols * 16 + 8) + doc.sections.Len() * 128)
+		sb.Append("# ")
+		sb.Append(doc.title)
+		sb.Append("\n\n")
+		if doc.watermark.Len() > 0 {
+			sb.Append("> **Watermark**: ")
+			sb.Append(doc.watermark)
+			sb.Append("\n\n")
+		}
+		if doc.pageHeader.subtitle.Len() > 0 {
+			sb.AppendByte(b'_')
+			AppendPageToken(sb, doc.pageHeader.subtitle, 1, totalPages)
+			sb.Append("_\n\n")
+		}
+
+		if doc.sections.Len() > 0 {
+			AppendMarkdownSections(sb, doc.sections)
+		}
+
+		var gi: I64 = 0
+		for gi < groups.Len() {
+			let g = groups[gi]
+			if doc.groupByCol >= 0 {
+				sb.Append("### Group: ")
+				sb.Append(g.key)
+				sb.Append("\n\n")
+			}
+			sb.AppendByte(b'|')
+			var ci: I64 = 0
+			for ci < nCols {
+				sb.AppendByte(b' ')
+				AppendMarkdownCell(sb, doc.headers[ci])
+				sb.Append(" |")
+				ci += 1
+			}
+			sb.Append("\n|")
+			ci = 0
+			for ci < nCols {
+				sb.Append(" --- |")
+				ci += 1
+			}
+			sb.AppendByte(b'\n')
+			var ri: I64 = 0
+			for ri < g.rows.Len() {
+				let row = g.rows[ri]
+				sb.AppendByte(b'|')
+				ci = 0
+				for ci < nCols {
+					sb.AppendByte(b' ')
+					if ci < row.Len() {
+						AppendMarkdownCell(sb, row[ci])
+					}
+					sb.Append(" |")
+					ci += 1
+				}
+				sb.AppendByte(b'\n')
+				ri += 1
+			}
+			sb.AppendByte(b'\n')
+			if doc.groupByCol >= 0 && g.aggregates.Len() > 0 {
+				sb.Append("**Subtotal (")
+				sb.Append(g.key)
+				sb.Append(")**: ")
+				AppendMarkdownAggLine(sb, g.aggregates)
+				sb.Append("\n\n")
+			}
+			gi += 1
+		}
+
+		if totals.Len() > 0 {
+			sb.Append("**Grand Total**: ")
+			AppendMarkdownAggLine(sb, totals)
+			sb.Append("\n\n")
+		}
+
+		sb.Append("---\n")
+		sb.Append(doc.author)
+		if doc.pageFooter.rightText.Len() > 0 {
+			sb.Append(" — ")
+			AppendPageToken(sb, doc.pageFooter.rightText, totalPages, totalPages)
+		}
+		sb.AppendByte(b'\n')
+		.Ok(RenderedReport{
+			format: self.FormatName()
+			mimeType: self.MimeType()
+			bytes: sb.Build().Bytes().ToList()
+		})
+	}
+}
+
+// --- 5. Terminal Table Renderer ---
+
+/// Aligned text/Markdown report renderer powered by `table.Table`.
+pub struct TableReportRenderer {
+	pub style: table.Style = .Rounded
+}
+
+def TableReportRenderer {
+	/// Constructs a `TableReportRenderer` with the default `.Rounded` border style.
+	pub fun New() -> TableReportRenderer {
+		TableReportRenderer{}
+	}
+}
+
+def TableReportRenderer: ReportRenderer {
+	pub fun FormatName(self) -> String {
+		_ = self
+		"table"
+	}
+
+	pub fun MimeType(self) -> String {
+		_ = self
+		"text/plain; charset=utf-8"
+	}
+
+	pub fun Render(self, doc: ReportDocument) -> RenderedReport ! ReportError {
+		try doc.Validate()
+		let totals = try doc.ComputeGrandTotals()
+		let totalPages = doc.TotalPageCount()
+
+		var tbl = table.Table.New()
+		tbl.SetStyle(self.style)
+		tbl.SetHeaders(doc.headers)
+		var ri: I64 = 0
+		for ri < doc.rows.Len() {
+			tbl.AddRow(doc.rows[ri])
+			ri += 1
+		}
+		if totals.Len() > 0 {
+			let nCols = doc.headers.Len()
+			let footer = List[String].WithCapacity(nCols)
+			var ci: I64 = 0
+			for ci < nCols {
+				if ci == 0 {
+					footer.Push("TOTAL")
+				} else if ci - 1 < totals.Len() {
+					let a = totals[ci - 1]
+					footer.Push(a.op.Label() + " " + a.value)
+				} else {
+					footer.Push("")
+				}
+				ci += 1
+			}
+			tbl.SetFooter(footer)
+		}
+		let rendered = tbl.Render()
+		let sb = StringBuilder.WithCapacity(doc.title.Len() + doc.watermark.Len() + rendered.Len() + 48)
+		sb.Append(doc.title)
+		if doc.watermark.Len() > 0 {
+			sb.Append(" [")
+			sb.Append(doc.watermark)
+			sb.AppendByte(b']')
+		}
+		sb.AppendByte(b'\n')
+		sb.Append(rendered)
+		sb.AppendByte(b'\n')
+		AppendPageToken(sb, doc.pageFooter.rightText, 1, totalPages)
+		sb.AppendByte(b'\n')
+		.Ok(RenderedReport{
+			format: self.FormatName()
+			mimeType: self.MimeType()
+			bytes: sb.Build().Bytes().ToList()
+		})
+	}
+}

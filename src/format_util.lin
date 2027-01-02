@@ -1,0 +1,153 @@
+//! Integer formatting, ASCII trimming, and dynamic `{page}` / `{pages}` token substitution utilities.
+
+@Inline
+fun AppendI64(sb: StringBuilder, v: I64) {
+	if v == 0 {
+		sb.AppendByte(b'0')
+		return
+	}
+	if v > 0 && v < 10 {
+		sb.AppendByte(b'0' + v as U8)
+		return
+	}
+	if v > 0 && v < 100 {
+		let d0 = v / 10
+		let d1 = v - d0 * 10
+		sb.AppendByte(b'0' + d0 as U8)
+		sb.AppendByte(b'0' + d1 as U8)
+		return
+	}
+	AppendI64General(sb, v)
+}
+
+fun AppendI64General(sb: StringBuilder, v: I64) {
+	var uv: U64 = if v < 0 {
+		sb.AppendByte(b'-')
+		0u64 - v as U64
+	} else {
+		v as U64
+	}
+	var div: U64 = 1u64
+	let limit = uv / 10u64
+	for div <= limit {
+		div = div * 10u64
+	}
+	for div > 0u64 {
+		let d = uv / div
+		sb.AppendByte(b'0' + d as U8)
+		uv = uv - d * div
+		div = div / 10u64
+	}
+}
+
+@Inline
+@NoGC
+fun FirstOpenBrace(bs: Slice[U8]) -> I64 {
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		if bs[i] == b'{' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+@Inline
+@NoGC
+fun MatchPageTokenAt(bs: Slice[U8], i: I64, n: I64) -> I64 {
+	// Returns 6 for "{page}", 7 for "{pages}", 0 otherwise.
+	if i + 6 <= n && bs[i + 1] == b'p' && bs[i + 2] == b'a' && bs[i + 3] == b'g' && bs[i + 4] == b'e' {
+		if bs[i + 5] == b'}' {
+			return 6
+		}
+		if i + 7 <= n && bs[i + 5] == b's' && bs[i + 6] == b'}' {
+			return 7
+		}
+	}
+	0
+}
+
+fun AppendPageToken(sb: StringBuilder, template: String, pageNum: I64, totalPages: I64) {
+	if template.Len() == 0 {
+		return
+	}
+	let bs = template.Bytes()
+	let first = FirstOpenBrace(bs)
+	if first < 0 {
+		sb.Append(template)
+		return
+	}
+	let n = bs.Len()
+	var segStart: I64 = 0
+	var i = first
+	for i < n {
+		if bs[i] == b'{' {
+			let tok = MatchPageTokenAt(bs, i, n)
+			if tok == 6 {
+				if i > segStart {
+					sb.Append(template.Slice(segStart, i))
+				}
+				AppendI64(sb, pageNum)
+				i += 6
+				segStart = i
+				continue
+			} else if tok == 7 {
+				if i > segStart {
+					sb.Append(template.Slice(segStart, i))
+				}
+				AppendI64(sb, totalPages)
+				i += 7
+				segStart = i
+				continue
+			}
+		}
+		i += 1
+	}
+	if segStart < n {
+		sb.Append(template.Slice(segStart, n))
+	}
+}
+
+/// Replaces `{page}` and `{pages}` placeholders inside header/footer text.
+pub fun FormatPageToken(template: String, pageNum: I64, totalPages: I64) -> String {
+	if template.Len() == 0 {
+		return ""
+	}
+	let bs = template.Bytes()
+	if FirstOpenBrace(bs) < 0 {
+		return template
+	}
+	let sb = StringBuilder.WithCapacity(bs.Len() + 16)
+	AppendPageToken(sb, template, pageNum, totalPages)
+	sb.Build()
+}
+
+@Inline
+@NoGC
+fun TrimAsciiString(s: String) -> String {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var lo: I64 = 0
+	for lo < n {
+		let b = bs[lo]
+		if b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' {
+			break
+		}
+		lo += 1
+	}
+	var hi = n
+	for hi > lo {
+		let b = bs[hi - 1]
+		if b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' {
+			break
+		}
+		hi -= 1
+	}
+	if lo == 0 && hi == n {
+		s
+	} else {
+		s.Slice(lo, hi)
+	}
+}
